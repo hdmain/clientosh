@@ -7,14 +7,14 @@
       "id": "ai-agent",
       "name": "AI agent",
       "description": "OpenAI-compatible terminal agent with streaming think, multi-step shell tools, Markdown chat, and auto-run for read-only commands. Loads only while installed and enabled.",
-      "version": "1.0.10",
+      "version": "1.0.9",
       "author": "clientosh",
       "homepage": "https://github.com/hdmain/clientosh",
       "artifacts": [
         {
           "abi": "qt6.11-macos",
           "url": "https://raw.githubusercontent.com/hdmain/clientosh/main/addons/packages/ai-agent/qt6.11-macos/ai_agent.dylib",
-          "sha256": "e910a36e42a41b31801eaa45403a96f660d94e5abf5177d2d98bde647de82d9d",
+          "sha256": "fa71f67368741c85b9b0720aea5743fd0a1495556045c7c3f0347a9155ee6954",
           "size": 223504
         },
         {
@@ -26,13 +26,13 @@
         {
           "abi": "qt6.4-linux-x64",
           "url": "https://raw.githubusercontent.com/hdmain/clientosh/main/addons/packages/ai-agent/qt6.4-linux-x64/ai_agent.so",
-          "sha256": "d31d5cf77b18b14553f7cea57b37873d1cf694f5ca3c2debfc97b6935f60e8c8",
+          "sha256": "ffa750e81854094617ddfa2661c26f1b451e0fb14db4c63574443359f4bde43d",
           "size": 243200
         },
         {
           "abi": "qt6.9-win64-mingw",
           "url": "https://raw.githubusercontent.com/hdmain/clientosh/main/addons/packages/ai-agent/qt6.9-win64-mingw/ai_agent.dll",
-          "sha256": "266ded3ea317bf23314a14a4018b0679d979e5bf1a39fa03925dce4ce09633be",
+          "sha256": "9b5d41dc3605f9461bee54c09605a8d2480070f09a68853792afa978d9efd15d",
           "size": 294544
         }
       ]
