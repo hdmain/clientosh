@@ -142,9 +142,7 @@ jobs:
 
   build-linux:
     name: Linux (.deb + .rpm + .AppImage + .tar.gz)
-    # Ubuntu 22.04 keeps .deb Depends on pre-t64 Qt/OpenSSL package names and
-    # FreeRDP 2, so packages install on 22.04+ (not only 24.04).
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     env:
       PACKAGE_LABEL: ${{ inputs.package_label }}
       BUILD_CHANNEL: ${{ inputs.build_channel }}
@@ -156,7 +154,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config dpkg-dev rpm \
-            qt6-base-dev libqt6svg6-dev libssh-dev libssl-dev freerdp2-dev \
+            qt6-base-dev libqt6svg6-dev libssh-dev libssl-dev freerdp3-dev \
             libgl1-mesa-dev libegl1-mesa-dev imagemagick libfuse2 file
 
       - name: Configure and build
