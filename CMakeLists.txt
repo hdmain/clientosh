@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(clientosh VERSION 1.0.9 LANGUAGES CXX)
+project(clientosh VERSION 1.0.10 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -717,9 +717,11 @@ if(UNIX AND NOT APPLE)
     set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
     set(CPACK_DEBIAN_FILE_NAME "DEB-DEFAULT")
     # Prefer auto shlibdeps when dpkg-dev is installed; keep explicit fallback deps.
+    # Use | alternatives so Depends stay installable on both Ubuntu 22.04 (classic
+    # Qt/OpenSSL names + FreeRDP 2) and 24.04 (t64 + FreeRDP 3).
     set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
     set(CPACK_DEBIAN_PACKAGE_DEPENDS
-        "libqt6widgets6 | libqt6widgets6t64, libqt6network6 | libqt6network6t64, libqt6svg6 | libqt6svg6t64, libssh-4, libssl3"
+        "libqt6core6 | libqt6core6t64, libqt6gui6 | libqt6gui6t64, libqt6widgets6 | libqt6widgets6t64, libqt6network6 | libqt6network6t64, libqt6svg6 | libqt6svg6t64, libssh-4, libssl3 | libssl3t64, libfreerdp2-2 | libfreerdp3-3, libfreerdp-client2-2 | libfreerdp-client3-3, libwinpr2-2 | libwinpr3-3"
     )
 
     # ---- RPM (Fedora / RHEL / openSUSE) ----
@@ -734,7 +736,7 @@ if(UNIX AND NOT APPLE)
     set(CPACK_RPM_PACKAGE_AUTOREQ ON)
     # libssh is dlopen'd / linked; listed deps mirror the Debian ones.
     set(CPACK_RPM_PACKAGE_REQUIRES
-        "qt6-qtbase, qt6-qtsvg, libssh, openssl-libs"
+        "qt6-qtbase, qt6-qtsvg, libssh, openssl-libs, freerdp-libs"
     )
 endif()
 

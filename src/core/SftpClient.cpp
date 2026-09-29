@@ -434,7 +434,8 @@ void SftpClient::connectHost(const SessionProfile& profile)
     char* home = sftp_canonicalize_path(sftp, ".");
     m_cwd = home ? QString::fromUtf8(home) : QStringLiteral("/");
     if (home) {
-        free(home);
+        // libssh allocates with its own allocator (separate heap on Windows DLLs).
+        ssh_string_free_char(home);
     }
     m_cwd = normalizeRemotePath(m_cwd);
     vlog(QStringLiteral("connectHost: connected cwd=%1").arg(m_cwd));
