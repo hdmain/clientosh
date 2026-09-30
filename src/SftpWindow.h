@@ -5,6 +5,7 @@
 #include "core/SftpCrossTransfer.h"
 
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QStringList>
 #include <QWidget>
@@ -78,11 +79,16 @@ private:
     void onEditedFileUploaded(bool ok, const QString& message, const QString& remotePath);
     void checkEditedFiles();
     void stopWatchingEditedFile(const QString& remotePath);
-    void setBusy(bool busy);
+    /** Lock only browse/nav actions (listing, mkdir, …). Table stays scrollable. */
+    void setBrowseBusy(bool busy);
+    void updateTransferButtons();
+    void updateTransferProgressUi(const QString& label, qint64 done, qint64 total);
+    void resetTransferSpeed();
     void populateTable();
     void setHideDotfiles(bool hide);
     void syncDotfilesToggle();
     void pumpQueue();
+    void ensureTransferClient();
     QString joinRemote(const QString& name) const;
     QString parentPath(const QString& path) const;
     QTableWidgetItem* itemAtRow(int row) const;
@@ -96,6 +102,10 @@ private:
 
     QThread* m_thread = nullptr;
     SftpClient* m_client = nullptr;
+    /** Separate SSH/SFTP session so transfers do not block directory listing. */
+    QThread* m_transferThread = nullptr;
+    SftpClient* m_transferClient = nullptr;
+    bool m_transferReady = false;
 
     QLabel* m_title = nullptr;
     QLineEdit* m_pathEdit = nullptr;
@@ -111,7 +121,7 @@ private:
     QToolButton* m_cancelBtn = nullptr;
     QLabel* m_status = nullptr;
 
-    bool m_busy = false;
+    bool m_browseBusy = false;
     bool m_cancelling = false;
 
     QStringList m_transferQueue;
@@ -119,6 +129,10 @@ private:
     quint64 m_queuedItems = 0;
     quint64 m_doneItems = 0;
     QString m_queueSummary;
+    QElapsedTimer m_speedTimer;
+    qint64 m_speedLastBytes = 0;
+    qint64 m_speedLastMs = 0;
+    double m_speedMBps = 0.0;
 
     QFileSystemWatcher* m_fileWatcher = nullptr;
     QTimer* m_syncTimer = nullptr;
