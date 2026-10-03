@@ -433,6 +433,10 @@ When enabled:
 
 Changes apply immediately as you edit the fields; reconnect open sessions to pick up a new proxy configuration.
 
+### Keyboard navigation
+
+Dashboard, settings, session form, and SFTP support mouse-free use: **Tab** / **Shift+Tab** move focus, **Enter** activates the selected host/file (or the default form button), **Esc** cancels the session form. In SFTP, **Backspace** goes up one directory. Inside a live terminal, **Tab** still goes to the remote shell (not UI focus).
+
 ### Keyboard shortcuts (all remappable)
 
 | Action | Default |
@@ -444,6 +448,7 @@ Changes apply immediately as you edit the fields; reconnect open sessions to pic
 | Open SFTP | `Ctrl+Shift+S` |
 | Clear active terminal | `Ctrl+Shift+K` |
 | Font bigger / smaller / reset | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| Next / previous panel | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 
 ### Command-line interface
 

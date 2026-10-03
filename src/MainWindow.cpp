@@ -29,6 +29,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QSettings>
+#include <QKeySequence>
 #include <QShortcut>
 #include <QShowEvent>
 #include <QStackedWidget>
@@ -732,8 +733,33 @@ void MainWindow::setupShortcuts()
     make(m_scFontLarger, [this]() { adjustAllTerminalFonts(1, false); });
     make(m_scFontSmaller, [this]() { adjustAllTerminalFonts(-1, false); });
     make(m_scFontReset, [this]() { adjustAllTerminalFonts(11, true); });
+    make(m_scNextPanel, [this]() { cycleWorkspacePanel(+1); });
+    make(m_scPrevPanel, [this]() { cycleWorkspacePanel(-1); });
 
     rebindShortcuts();
+}
+
+void MainWindow::cycleWorkspacePanel(int delta)
+{
+    if (!m_workspace) {
+        return;
+    }
+    const QList<PanelRef> panels = m_workspace->openPanels();
+    if (panels.isEmpty()) {
+        return;
+    }
+    showWorkspace();
+    int index = 0;
+    const PanelRef active = m_workspace->activePanel();
+    for (int i = 0; i < panels.size(); ++i) {
+        if (panels[i] == active) {
+            index = i;
+            break;
+        }
+    }
+    const int next = (index + delta) % panels.size();
+    const int wrapped = next < 0 ? next + panels.size() : next;
+    openOrFocusPanel(panels[wrapped]);
 }
 
 void MainWindow::rebindShortcuts()
@@ -754,6 +780,8 @@ void MainWindow::rebindShortcuts()
     bind(m_scFontLarger, AppSettings::shortcutFontLarger());
     bind(m_scFontSmaller, AppSettings::shortcutFontSmaller());
     bind(m_scFontReset, AppSettings::shortcutFontReset());
+    bind(m_scNextPanel, QKeySequence(Qt::CTRL | Qt::Key_Tab));
+    bind(m_scPrevPanel, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab));
 }
 
 void MainWindow::adjustAllTerminalFonts(int deltaOrAbsolute, bool absolute)

@@ -31,7 +31,7 @@ QToolButton* makeNavIcon(const QString& iconPath, const QString& tip, QWidget* p
     btn->setIcon(QIcon(iconPath));
     btn->setIconSize(QSize(14, 14));
     btn->setToolTip(tip);
-    btn->setFocusPolicy(Qt::NoFocus);
+    btn->setFocusPolicy(Qt::TabFocus);
     btn->setObjectName(QStringLiteral("navIconBtn"));
     btn->setCursor(Qt::PointingHandCursor);
     btn->setFixedSize(24, 22);

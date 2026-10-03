@@ -42,6 +42,7 @@ private:
     void applyTheme();
     void setupShortcuts();
     void rebindShortcuts();
+    void cycleWorkspacePanel(int delta);
     void adjustAllTerminalFonts(int deltaOrAbsolute, bool absolute);
     void toggleDashboard();
     void showDashboard();
@@ -96,4 +97,6 @@ private:
     QShortcut* m_scFontLarger = nullptr;
     QShortcut* m_scFontSmaller = nullptr;
     QShortcut* m_scFontReset = nullptr;
+    QShortcut* m_scNextPanel = nullptr;
+    QShortcut* m_scPrevPanel = nullptr;
 };

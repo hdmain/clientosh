@@ -19,6 +19,7 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -47,7 +48,7 @@ QToolButton* makeSftpBtn(const QString& icon, const QString& tip, QWidget* paren
     btn->setIconSize(QSize(14, 14));
     btn->setToolTip(tip);
     btn->setAutoRaise(true);
-    btn->setFocusPolicy(Qt::NoFocus);
+    btn->setFocusPolicy(Qt::TabFocus);
     btn->setObjectName(QStringLiteral("navIconBtn"));
     btn->setCursor(Qt::PointingHandCursor);
     btn->setFixedSize(26, 24);
@@ -228,6 +229,7 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
     m_cancelBtn->setObjectName(QStringLiteral("sftpCancel"));
     m_cancelBtn->setText(QStringLiteral("cancel"));
     m_cancelBtn->setToolTip(QStringLiteral("cancel active uploads/downloads"));
+    m_cancelBtn->setFocusPolicy(Qt::TabFocus);
     m_cancelBtn->hide();
 
     auto* transferRow = new QWidget(this);
@@ -331,6 +333,9 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
                                   Q_ARG(QString, m_pathEdit->text().trimmed()));
     });
     connect(m_table, &QTableWidget::cellDoubleClicked, this, [this](int, int) { openOrEditSelected(); });
+    connect(m_table, &QTableWidget::itemActivated, this, [this](QTableWidgetItem*) {
+        openOrEditSelected();
+    });
     m_table->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_table, &QTableWidget::customContextMenuRequested, this,
             [this](const QPoint& pos) { showContextMenu(m_table->viewport()->mapToGlobal(pos)); });
@@ -1266,6 +1271,13 @@ bool SftpWindow::eventFilter(QObject* watched, QEvent* event)
     const bool isTable = (watched == m_table);
     if (!isTableViewport && !isTable) {
         return QWidget::eventFilter(watched, event);
+    }
+    if (isTable && event->type() == QEvent::KeyPress) {
+        auto* ke = static_cast<QKeyEvent*>(event);
+        if (ke->key() == Qt::Key_Backspace) {
+            goUp();
+            return true;
+        }
     }
     if (event->type() == QEvent::MouseButtonPress) {
         auto* me = static_cast<QMouseEvent*>(event);

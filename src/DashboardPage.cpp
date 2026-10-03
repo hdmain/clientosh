@@ -58,8 +58,10 @@
 #include <QTreeWidget>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QKeySequence>
 #include <QKeySequenceEdit>
 #include <QLabel>
+#include <QShortcut>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
@@ -488,7 +490,7 @@ QToolButton* makeSidebarNav(const QString& iconPath, const QString& text, QWidge
     btn->setIconSize(QSize(14, 14));
     btn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     btn->setCheckable(true);
-    btn->setFocusPolicy(Qt::NoFocus);
+    btn->setFocusPolicy(Qt::TabFocus);
     btn->setCursor(Qt::PointingHandCursor);
     btn->setObjectName(QStringLiteral("sideNavBtn"));
     btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -570,7 +572,7 @@ void styleTable(QTableWidget* table)
     table->setSelectionMode(QAbstractItemView::SingleSelection);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setShowGrid(false);
-    table->setFocusPolicy(Qt::NoFocus);
+    table->setFocusPolicy(Qt::StrongFocus);
     table->setAlternatingRowColors(false);
     table->setWordWrap(false);
     table->setIconSize(QSize(14, 14));
@@ -686,7 +688,7 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
                                       QStringLiteral("New Session"), m_topBar);
     m_newSessionBtn->setObjectName(QStringLiteral("dashPrimary"));
     m_newSessionBtn->setIconSize(QSize(13, 13));
-    m_newSessionBtn->setFocusPolicy(Qt::NoFocus);
+    m_newSessionBtn->setFocusPolicy(Qt::TabFocus);
     m_newSessionBtn->setFixedHeight(30);
     topLay->addWidget(m_newSessionBtn);
 
@@ -730,7 +732,7 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
     m_savedTree->setSelectionMode(QAbstractItemView::SingleSelection);
     m_savedTree->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_savedTree->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_savedTree->setFocusPolicy(Qt::NoFocus);
+    m_savedTree->setFocusPolicy(Qt::StrongFocus);
     m_savedTree->setContextMenuPolicy(Qt::CustomContextMenu);
     hostTree->setProfileDropHandler([this](const QString& profileId, const QString& tagName,
                                            const QString& beforeProfileId) {
@@ -841,7 +843,7 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
     for (QPushButton* button :
          {m_importKeyBtn, m_generateKeyBtn, m_renameKeyBtn, m_passphraseKeyBtn, m_removeKeyBtn}) {
         button->setObjectName(QStringLiteral("dashButton"));
-        button->setFocusPolicy(Qt::NoFocus);
+        button->setFocusPolicy(Qt::TabFocus);
     }
     keysToolbarLay->addWidget(m_agentStatus, 1);
     keysToolbarLay->addWidget(m_importKeyBtn);
@@ -933,7 +935,7 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
 
     auto* clearLogs = new QPushButton(QStringLiteral("clear"), m_logsPage);
     clearLogs->setObjectName(QStringLiteral("dashButton"));
-    clearLogs->setFocusPolicy(Qt::NoFocus);
+    clearLogs->setFocusPolicy(Qt::TabFocus);
     clearLogs->setFixedWidth(72);
     auto* logsRow = new QHBoxLayout;
     logsRow->addStretch(1);
@@ -1037,7 +1039,7 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
     m_settingsNav = new QListWidget(setBody);
     m_settingsNav->setObjectName(QStringLiteral("settingsNav"));
     m_settingsNav->setFixedWidth(148);
-    m_settingsNav->setFocusPolicy(Qt::NoFocus);
+    m_settingsNav->setFocusPolicy(Qt::StrongFocus);
     m_settingsNav->viewport()->setCursor(Qt::PointingHandCursor);
     m_settingsNav->setSpacing(1);
     m_settingsNav->addItems({QStringLiteral("General"), QStringLiteral("Appearance"),
@@ -1914,7 +1916,9 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
                                     QStringLiteral("Save settings"), setFooter);
     setSave->setObjectName(QStringLiteral("dashPrimary"));
     setSave->setIconSize(QSize(13, 13));
-    setSave->setFocusPolicy(Qt::NoFocus);
+    setSave->setFocusPolicy(Qt::TabFocus);
+    setSave->setDefault(true);
+    setSave->setAutoDefault(true);
     setFootLay->addStretch(1);
     setFootLay->addWidget(setSave);
     setOuter->addWidget(setFooter);
@@ -2139,7 +2143,7 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
         m_keyringCombo = new QComboBox(m_authKeyringPanel);
         m_manageKeysBtn = new QPushButton(QStringLiteral("Manage keys…"), m_authKeyringPanel);
         m_manageKeysBtn->setObjectName(QStringLiteral("dashButton"));
-        m_manageKeysBtn->setFocusPolicy(Qt::NoFocus);
+        m_manageKeysBtn->setFocusPolicy(Qt::TabFocus);
         auto* keyringRow = new QWidget(m_authKeyringPanel);
         auto* keyringLay = new QHBoxLayout(keyringRow);
         keyringLay->setContentsMargins(0, 0, 0, 0);
@@ -2164,7 +2168,7 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
         m_keyPathEdit->setPlaceholderText(QStringLiteral("path to private key"));
         m_browseKeyBtn = new QPushButton(QStringLiteral("Browse…"), m_authKeyFilePanel);
         m_browseKeyBtn->setObjectName(QStringLiteral("dashButton"));
-        m_browseKeyBtn->setFocusPolicy(Qt::NoFocus);
+        m_browseKeyBtn->setFocusPolicy(Qt::TabFocus);
         auto* keyRow = new QWidget(m_authKeyFilePanel);
         auto* keyLay = new QHBoxLayout(keyRow);
         keyLay->setContentsMargins(0, 0, 0, 0);
@@ -2211,8 +2215,10 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
     connectBtn->setObjectName(QStringLiteral("dashPrimary"));
     for (auto* b : {backBtn, saveBtn, connectBtn}) {
         b->setIconSize(QSize(13, 13));
-        b->setFocusPolicy(Qt::NoFocus);
+        b->setFocusPolicy(Qt::TabFocus);
+        b->setAutoDefault(true);
     }
+    connectBtn->setDefault(true);
     formRow->addWidget(backBtn);
     formRow->addStretch(1);
     formRow->addWidget(saveBtn);
@@ -2444,9 +2450,11 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
 
     connect(clearLogs, &QPushButton::clicked, this, [this]() { m_logsView->clear(); });
     connect(m_passEdit, &QLineEdit::returnPressed, this, &DashboardPage::connectFromForm);
+    connect(m_hostEdit, &QLineEdit::returnPressed, this, &DashboardPage::connectFromForm);
+    connect(m_userEdit, &QLineEdit::returnPressed, this, &DashboardPage::connectFromForm);
     connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString&) { applySavedFilter(); });
 
-    connect(m_savedTree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int) {
+    auto activateHostItem = [this](QTreeWidgetItem* item) {
         if (item && item->parent()) {
             const QString id = item->data(0, Qt::UserRole).toString();
             if (item->data(0, Qt::UserRole + 1).toString() == QLatin1String("live")) {
@@ -2454,8 +2462,18 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
             } else {
                 openSavedProfile(id);
             }
+        } else if (item && !item->parent()) {
+            item->setExpanded(!item->isExpanded());
         }
-    });
+    };
+    connect(m_savedTree, &QTreeWidget::itemDoubleClicked, this,
+            [activateHostItem](QTreeWidgetItem* item, int) { activateHostItem(item); });
+    connect(m_savedTree, &QTreeWidget::itemActivated, this,
+            [activateHostItem](QTreeWidgetItem* item, int) { activateHostItem(item); });
+
+    auto* formEsc = new QShortcut(QKeySequence(Qt::Key_Escape), m_formPage);
+    formEsc->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(formEsc, &QShortcut::activated, this, &DashboardPage::showHome);
     connect(m_sessions, &SessionManager::sessionOpened, this, [this](const QString& id) {
         rebuildActiveList();
         rebuildSavedList();
@@ -3146,6 +3164,9 @@ void DashboardPage::showHome()
 {
     refresh();
     setNavPage(NavPage::Hosts);
+    if (m_savedTree) {
+        m_savedTree->setFocus(Qt::OtherFocusReason);
+    }
 }
 
 void DashboardPage::showNewSessionForm()
@@ -3161,6 +3182,8 @@ void DashboardPage::showNewSessionForm()
     m_saveProfileBtn->style()->unpolish(m_saveProfileBtn);
     m_saveProfileBtn->style()->polish(m_saveProfileBtn);
     m_connectProfileBtn->show();
+    m_connectProfileBtn->setDefault(true);
+    m_saveProfileBtn->setDefault(false);
     m_savePass->setChecked(AppSettings::savePasswordDefault());
     setNavPage(NavPage::Form);
     m_hostEdit->setFocus();
@@ -3184,6 +3207,8 @@ void DashboardPage::showEditSessionForm(const QString& profileId)
     m_saveProfileBtn->style()->unpolish(m_saveProfileBtn);
     m_saveProfileBtn->style()->polish(m_saveProfileBtn);
     m_connectProfileBtn->hide();
+    m_saveProfileBtn->setDefault(true);
+    m_connectProfileBtn->setDefault(false);
     setNavPage(NavPage::Form);
     m_nameEdit->setFocus();
 }
