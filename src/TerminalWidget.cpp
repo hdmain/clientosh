@@ -434,20 +434,6 @@ void TerminalWidget::ensureGrid(int cols, int rows)
 
 void TerminalWidget::resizeGrid(int cols, int rows)
 {
-    auto resizeBuf = [&](QVector<Cell>& buf, int oldCols, int oldRows) {
-        QVector<Cell> next(cols * rows);
-        const int copyRows = qMin(rows, oldRows);
-        const int copyCols = qMin(cols, oldCols);
-        for (int r = 0; r < copyRows; ++r) {
-            for (int c = 0; c < copyCols; ++c) {
-                if (!buf.isEmpty() && buf.size() >= oldCols * oldRows) {
-                    next[r * cols + c] = buf[r * oldCols + c];
-                }
-            }
-        }
-        buf = std::move(next);
-    };
-
     const int oldCols = m_cols;
     const int oldRows = m_rows;
     const bool fullHeightScrollRegion = m_scrollTop == 0
@@ -455,24 +441,109 @@ void TerminalWidget::resizeGrid(int cols, int rows)
     const bool fullHeightMainScrollRegion = m_mainScrollTop == 0
         && m_mainScrollBottom == oldRows - 1;
 
+    // Returns how many rows the surviving content moved down (negative = up).
+    // Primary screen: shrinking pushes top lines into scrollback; growing pulls
+    // them back — so resize no longer deletes the bottom of the viewport.
+    auto resizeBuf = [&](QVector<Cell>& buf, bool useScrollback) -> int {
+        QVector<Cell> next(cols * rows);
+        if (buf.isEmpty() || oldCols <= 0 || oldRows <= 0
+            || buf.size() < oldCols * oldRows) {
+            buf = std::move(next);
+            return 0;
+        }
+
+        const int copyCols = qMin(cols, oldCols);
+        int rowDelta = 0;
+
+        if (rows < oldRows) {
+            // Keep the bottom of the screen (cursor / recent output).
+            const int drop = oldRows - rows;
+            rowDelta = -drop;
+            if (useScrollback) {
+                for (int i = 0; i < drop; ++i) {
+                    QVector<Cell> line(cols);
+                    for (int c = 0; c < copyCols; ++c) {
+                        line[c] = buf[i * oldCols + c];
+                    }
+                    m_scrollback.push_back(std::move(line));
+                }
+                trimScrollback();
+                if (m_viewOffset > 0) {
+                    m_viewOffset = qMin(m_viewOffset + drop, maxViewOffset());
+                }
+            }
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < copyCols; ++c) {
+                    next[r * cols + c] = buf[(r + drop) * oldCols + c];
+                }
+            }
+        } else if (rows > oldRows) {
+            const int want = rows - oldRows;
+            if (useScrollback) {
+                const int take = qMin(want, m_scrollback.size());
+                const int blank = want - take;
+                rowDelta = want;
+                for (int i = 0; i < take; ++i) {
+                    const QVector<Cell>& line = m_scrollback[m_scrollback.size() - take + i];
+                    const int lineCols = qMin(cols, line.size());
+                    for (int c = 0; c < lineCols; ++c) {
+                        next[(blank + i) * cols + c] = line[c];
+                    }
+                }
+                if (take > 0) {
+                    m_scrollback.erase(m_scrollback.end() - take, m_scrollback.end());
+                    if (m_viewOffset > 0) {
+                        m_viewOffset = qMax(0, m_viewOffset - take);
+                    }
+                }
+                for (int r = 0; r < oldRows; ++r) {
+                    for (int c = 0; c < copyCols; ++c) {
+                        next[(want + r) * cols + c] = buf[r * oldCols + c];
+                    }
+                }
+            } else {
+                // Inactive / alt buffer: keep content at the top, blank below.
+                for (int r = 0; r < oldRows; ++r) {
+                    for (int c = 0; c < copyCols; ++c) {
+                        next[r * cols + c] = buf[r * oldCols + c];
+                    }
+                }
+            }
+        } else {
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < copyCols; ++c) {
+                    next[r * cols + c] = buf[r * oldCols + c];
+                }
+            }
+        }
+
+        buf = std::move(next);
+        return rowDelta;
+    };
+
+    int activeDelta = 0;
+    int mainDelta = 0;
     if (m_altScreen) {
-        resizeBuf(m_cells, oldCols, oldRows);
+        activeDelta = resizeBuf(m_cells, false);
         if (m_mainCells.size() == oldCols * oldRows) {
-            resizeBuf(m_mainCells, oldCols, oldRows);
+            mainDelta = resizeBuf(m_mainCells, true);
         }
         m_altCells = m_cells;
     } else {
-        resizeBuf(m_cells, oldCols, oldRows);
+        activeDelta = resizeBuf(m_cells, true);
         if (m_altCells.size() == oldCols * oldRows) {
-            resizeBuf(m_altCells, oldCols, oldRows);
+            resizeBuf(m_altCells, false);
         }
         m_mainCells = m_cells;
+        mainDelta = activeDelta;
     }
 
     m_cols = cols;
     m_rows = rows;
     m_cx = qBound(0, m_cx, m_cols - 1);
-    m_cy = qBound(0, m_cy, m_rows - 1);
+    m_cy = qBound(0, m_cy + activeDelta, m_rows - 1);
+    m_mainCx = qBound(0, m_mainCx, m_cols - 1);
+    m_mainCy = qBound(0, m_mainCy + mainDelta, m_rows - 1);
 
     // A normal full-screen terminal region must grow again after a temporary
     // shrink (notably the 2 px -> 50% splitter opening animation). Previously
@@ -497,7 +568,9 @@ void TerminalWidget::resizeGrid(int cols, int rows)
     }
 
     for (QVector<Cell>& line : m_scrollback) {
-        line.resize(cols);
+        if (line.size() != cols) {
+            line.resize(cols);
+        }
     }
     m_viewOffset = qMin(m_viewOffset, maxViewOffset());
     syncScrollBar();
