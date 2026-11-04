@@ -640,6 +640,10 @@ void TerminalWidget::resetTerminalState()
     m_lastMouseCell = QPoint(-1, -1);
     updateQtMouseTracking();
     m_lastChar = U' ';
+    m_lastPutCx = -1;
+    m_lastPutCy = -1;
+    m_lastPutWidth = 0;
+    m_zwjPending = false;
     m_scrollTop = 0;
     m_scrollBottom = qMax(0, m_rows - 1);
     m_g0 = Charset::Ascii;
@@ -884,8 +888,9 @@ int TerminalWidget::charDisplayWidth(char32_t ucs) const
         return 0;
     }
 
-    // Zero-width / format chars (ZWSP U+200B is common between box-drawing runs)
+    // Zero-width / format / variation selectors / ZWJ (emoji sequences)
     if (ucs == 0x00AD || ucs == 0x034F || ucs == 0x061C
+        || ucs == 0x200D // ZWJ
         || (ucs >= 0x17B4 && ucs <= 0x17B5)
         || (ucs >= 0x180B && ucs <= 0x180E)
         || (ucs >= 0x200B && ucs <= 0x200F)
@@ -894,11 +899,12 @@ int TerminalWidget::charDisplayWidth(char32_t ucs) const
         || (ucs >= 0x2066 && ucs <= 0x206F)
         || ucs == 0xFEFF
         || (ucs >= 0xFE00 && ucs <= 0xFE0F)
-        || (ucs >= 0xE0100 && ucs <= 0xE01EF)) {
+        || (ucs >= 0xE0100 && ucs <= 0xE01EF)
+        || (ucs >= 0x1F3FB && ucs <= 0x1F3FF)) { // emoji skin-tone modifiers
         return 0;
     }
 
-    // Non-spacing / enclosing combining marks
+    // Non-spacing / enclosing combining marks (incl. keycap U+20E3)
     const QString s = QString::fromUcs4(&ucs, 1);
     if (!s.isEmpty()) {
         const QChar::Category cat = s.at(0).category();
@@ -907,10 +913,30 @@ int TerminalWidget::charDisplayWidth(char32_t ucs) const
         }
     }
 
-    // Ambiguous / wide (simplified wcwidth — CJK, fullwidth, emoji blocks)
+    // Wide: CJK, fullwidth, and emoji presentation (Unicode TR#11 / emoji defaults)
     if (ucs >= 0x1100) {
         if ((ucs <= 0x115F)
+            || ucs == 0x231A || ucs == 0x231B
             || ucs == 0x2329 || ucs == 0x232A
+            || (ucs >= 0x23E9 && ucs <= 0x23EC)
+            || ucs == 0x23F0 || ucs == 0x23F3
+            || (ucs >= 0x25FD && ucs <= 0x25FE)
+            || (ucs >= 0x2614 && ucs <= 0x2615)
+            || (ucs >= 0x2648 && ucs <= 0x2653)
+            || ucs == 0x267F || ucs == 0x2693 || ucs == 0x26A1
+            || (ucs >= 0x26AA && ucs <= 0x26AB)
+            || (ucs >= 0x26BD && ucs <= 0x26BE)
+            || (ucs >= 0x26C4 && ucs <= 0x26C5)
+            || ucs == 0x26CE || ucs == 0x26D4 || ucs == 0x26EA
+            || (ucs >= 0x26F2 && ucs <= 0x26F3)
+            || ucs == 0x26F5 || ucs == 0x26FA || ucs == 0x26FD
+            || ucs == 0x2705 || (ucs >= 0x270A && ucs <= 0x270B)
+            || ucs == 0x2728 || ucs == 0x274C || ucs == 0x274E
+            || (ucs >= 0x2753 && ucs <= 0x2755) || ucs == 0x2757
+            || (ucs >= 0x2795 && ucs <= 0x2797)
+            || ucs == 0x27B0 || ucs == 0x27BF
+            || (ucs >= 0x2B1B && ucs <= 0x2B1C)
+            || ucs == 0x2B50 || ucs == 0x2B55
             || (ucs >= 0x2E80 && ucs <= 0xA4CF && ucs != 0x303F)
             || (ucs >= 0xAC00 && ucs <= 0xD7A3)
             || (ucs >= 0xF900 && ucs <= 0xFAFF)
@@ -918,13 +944,86 @@ int TerminalWidget::charDisplayWidth(char32_t ucs) const
             || (ucs >= 0xFE30 && ucs <= 0xFE6F)
             || (ucs >= 0xFF00 && ucs <= 0xFF60)
             || (ucs >= 0xFFE0 && ucs <= 0xFFE6)
-            || (ucs >= 0x1F300 && ucs <= 0x1F64F)
-            || (ucs >= 0x1F900 && ucs <= 0x1F9FF)
+            || (ucs >= 0x1F000 && ucs <= 0x1F02F)  // Mahjong
+            || (ucs >= 0x1F0A0 && ucs <= 0x1F0FF)  // Playing cards
+            || (ucs >= 0x1F200 && ucs <= 0x1F2FF)
+            || (ucs >= 0x1F300 && ucs <= 0x1F5FF)  // Misc Symbols and Pictographs
+            || (ucs >= 0x1F600 && ucs <= 0x1F64F)  // Emoticons
+            || (ucs >= 0x1F680 && ucs <= 0x1F6FF)  // Transport and Map
+            || (ucs >= 0x1F700 && ucs <= 0x1F77F)
+            || (ucs >= 0x1F780 && ucs <= 0x1F7FF)
+            || (ucs >= 0x1F800 && ucs <= 0x1F8FF)
+            || (ucs >= 0x1F900 && ucs <= 0x1F9FF)  // Supplemental Symbols and Pictographs
+            || (ucs >= 0x1FA00 && ucs <= 0x1FAFF)  // Symbols and Pictographs Extended-A
+            || (ucs >= 0x1FB00 && ucs <= 0x1FBFF)
             || (ucs >= 0x20000 && ucs <= 0x3FFFD)) {
             return 2;
         }
     }
     return 1;
+}
+
+QString TerminalWidget::cellText(const Cell& cell) const
+{
+    if (cell.wideCont || cell.ch == 0) {
+        return {};
+    }
+    QString text = QString::fromUcs4(&cell.ch, 1);
+    text += cell.marks;
+    return text;
+}
+
+bool TerminalWidget::attachCombining(char32_t ch)
+{
+    if (m_lastPutCx < 0 || m_lastPutCy < 0 || m_lastPutCy >= m_rows || m_lastPutCx >= m_cols) {
+        return false;
+    }
+    Cell& base = cellAt(m_lastPutCy, m_lastPutCx);
+    if (base.wideCont || base.ch == 0) {
+        return false;
+    }
+
+    base.marks += QString::fromUcs4(&ch, 1);
+    m_zwjPending = (ch == 0x200D);
+
+    auto ensureWide = [&]() {
+        if (m_lastPutWidth >= 2) {
+            return;
+        }
+        const int nextCol = m_lastPutCx + 1;
+        if (nextCol >= m_cols) {
+            return;
+        }
+        Cell& cont = cellAt(m_lastPutCy, nextCol);
+        cont = m_attr;
+        cont.ch = 0;
+        cont.marks.clear();
+        cont.wideCont = true;
+        m_lastPutWidth = 2;
+        if (m_cx == nextCol) {
+            if (nextCol + 1 >= m_cols) {
+                m_pendingWrap = m_autoWrap;
+                m_cx = m_cols - 1;
+            } else {
+                m_cx = nextCol + 1;
+                m_pendingWrap = false;
+            }
+        }
+    };
+
+    // VS16 (emoji presentation): promote ambiguous (width-1) symbols like ♥ to wide
+    if (ch == 0xFE0F) {
+        ensureWide();
+    }
+
+    // Regional indicator pair (flag): second RI attaches and becomes wide
+    const bool baseIsRI = (base.ch >= 0x1F1E6 && base.ch <= 0x1F1FF);
+    const bool chIsRI = (ch >= 0x1F1E6 && ch <= 0x1F1FF);
+    if (baseIsRI && chIsRI) {
+        ensureWide();
+    }
+
+    return true;
 }
 
 void TerminalWidget::putChar(char32_t ch)
@@ -933,11 +1032,36 @@ void TerminalWidget::putChar(char32_t ch)
         return;
     }
 
+    // After ZWJ, the next emoji joins the previous cluster (👨‍👩‍👧)
+    if (m_zwjPending && charDisplayWidth(ch) > 0) {
+        if (attachCombining(ch)) {
+            return;
+        }
+        m_zwjPending = false;
+    }
+
+    // Regional indicators: pair into one flag grapheme when possible
+    if (ch >= 0x1F1E6 && ch <= 0x1F1FF
+        && m_lastPutCx >= 0 && m_lastPutCy == m_cy
+        && m_lastPutCx < m_cols) {
+        Cell& prev = cellAt(m_lastPutCy, m_lastPutCx);
+        if (!prev.wideCont && prev.ch >= 0x1F1E6 && prev.ch <= 0x1F1FF && prev.marks.isEmpty()) {
+            attachCombining(ch);
+            return;
+        }
+    }
+
     const int width = charDisplayWidth(ch);
     if (width <= 0) {
-        // Zero-width (e.g. U+200B): do not consume a cell — otherwise ═​═ looks spaced
+        // Zero-width / combiners: attach to previous base so emoji sequences stay intact
+        if (!attachCombining(ch)) {
+            // orphan zero-width (e.g. ZWSP): drop — do not consume a cell
+            m_zwjPending = false;
+        }
         return;
     }
+
+    m_zwjPending = false;
 
     if (m_pendingWrap && m_autoWrap) {
         carriageReturn();
@@ -961,12 +1085,19 @@ void TerminalWidget::putChar(char32_t ch)
     Cell& cell = cellAt(m_cy, m_cx);
     cell = m_attr;
     cell.ch = ch;
+    cell.marks.clear();
+    cell.wideCont = false;
     m_lastChar = ch;
+    m_lastPutCx = m_cx;
+    m_lastPutCy = m_cy;
+    m_lastPutWidth = width;
 
     for (int i = 1; i < width && (m_cx + i) < m_cols; ++i) {
         Cell& cont = cellAt(m_cy, m_cx + i);
         cont = m_attr;
-        cont.ch = U' '; // wide-tail placeholder (background only)
+        cont.ch = 0;
+        cont.marks.clear();
+        cont.wideCont = true;
     }
 
     if (m_cx + width >= m_cols) {
@@ -2055,8 +2186,11 @@ QString TerminalWidget::selectedText() const
             }
             text += QLatin1Char('\n');
         }
-        const char32_t ch = cellAtAbsLine(r, c).ch;
-        text += QString::fromUcs4(&ch, 1);
+        const Cell& cell = cellAtAbsLine(r, c);
+        if (cell.wideCont) {
+            continue;
+        }
+        text += cellText(cell);
     }
 
     while (text.endsWith(QLatin1Char(' '))) {
@@ -2137,13 +2271,15 @@ QString TerminalWidget::captureRecentText(int maxLines) const
         QString line;
         line.reserve(m_cols);
         for (int c = 0; c < m_cols; ++c) {
-            const char32_t ch = cellAtAbsLine(abs, c).ch;
-            if (ch == 0 || ch == U' ') {
+            const Cell& cell = cellAtAbsLine(abs, c);
+            if (cell.wideCont) {
+                continue;
+            }
+            const QString chunk = cellText(cell);
+            if (chunk.isEmpty() || (chunk.size() == 1 && chunk.at(0) == QLatin1Char(' '))) {
                 line.append(QLatin1Char(' '));
-            } else if (ch > 0xFFFF) {
-                line.append(QChar(QChar::ReplacementCharacter));
             } else {
-                line.append(QChar(ushort(ch)));
+                line += chunk;
             }
         }
         while (line.endsWith(QLatin1Char(' '))) {
@@ -2583,11 +2719,22 @@ QString TerminalWidget::lineTextAt(int viewRow) const
     QString line;
     line.reserve(m_cols);
     for (int c = 0; c < m_cols; ++c) {
-        const char32_t ch = displayCell(viewRow, c).ch;
-        if (ch == 0 || ch > 0xFFFF) {
+        const Cell& cell = displayCell(viewRow, c);
+        if (cell.wideCont) {
+            line.append(QLatin1Char(' ')); // keep column alignment for highlighters
+            continue;
+        }
+        const QString chunk = cellText(cell);
+        if (chunk.isEmpty()) {
             line.append(QLatin1Char(' '));
         } else {
-            line.append(QChar(ushort(ch)));
+            // Highlighters are column-oriented; use first UTF-16 unit as cell stand-in
+            // but keep full emoji out of the ASCII highlight path via replacement for BMP-only checks.
+            if (cell.ch > 0xFFFF || !cell.marks.isEmpty()) {
+                line.append(QLatin1Char(' '));
+            } else {
+                line += chunk;
+            }
         }
     }
     return line;
@@ -2792,16 +2939,24 @@ void TerminalWidget::paintEvent(QPaintEvent*)
                 p.fillRect(cellRect, bg);
             }
 
-            if (cell.ch != U' ' && cell.ch != 0) {
+            // Wide-tail cells only contribute background (already filled above)
+            if (cell.wideCont || cell.ch == 0) {
+                continue;
+            }
+
+            if (cell.ch != U' ') {
+                const int glyphCols = (c + 1 < m_cols && displayCell(r, c + 1).wideCont) ? 2 : 1;
+                const QRect glyphRect(c * cw, r * ch, glyphCols * cw, ch);
                 if (!drawBoxDrawing(p, cell.ch, cellRect, fg)) {
                     p.setFont(f);
                     p.setPen(fg);
-                    p.setClipRect(cellRect, Qt::IntersectClip);
-                    const QString text = QString::fromUcs4(&cell.ch, 1);
-                    const int x = cellRect.x();
-                    const int y = cellRect.y() + baseline;
+                    // Clip to full glyph width so emoji/CJK are not cut in half
+                    p.setClipRect(glyphRect, Qt::IntersectClip);
+                    const QString text = cellText(cell);
+                    const int x = glyphRect.x();
+                    const int y = glyphRect.y() + baseline;
                     p.drawText(x, y, text);
-                    if (cell.bold || highlighted) {
+                    if ((cell.bold || highlighted) && glyphCols == 1 && cell.marks.isEmpty()) {
                         p.drawText(x + 1, y, text);
                     }
                     p.setClipping(false);
@@ -2809,7 +2964,7 @@ void TerminalWidget::paintEvent(QPaintEvent*)
 
                 if (cell.underline) {
                     p.setPen(fg);
-                    p.drawLine(c * cw, r * ch + ch - 1, c * cw + cw - 1, r * ch + ch - 1);
+                    p.drawLine(glyphRect.left(), r * ch + ch - 1, glyphRect.right(), r * ch + ch - 1);
                 }
             }
         }

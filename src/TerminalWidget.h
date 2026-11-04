@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QPoint>
+#include <QString>
 #include <QVector>
 #include <QWidget>
 
@@ -67,11 +68,13 @@ protected:
 private:
     struct Cell {
         char32_t ch = U' ';
+        QString marks; // ZWJ / VS / skin-tone / combining marks after base
         QRgb fg = qRgb(0xc8, 0xc8, 0xc8);
         QRgb bg = qRgb(0x1a, 0x1a, 0x1a);
         bool bold = false;
         bool underline = false;
         bool inverse = false;
+        bool wideCont = false; // second cell of a wide (emoji/CJK) glyph
     };
 
     enum class ParseState {
@@ -93,6 +96,8 @@ private:
     const Cell& cellAt(int row, int col) const;
     void putChar(char32_t ch);
     int charDisplayWidth(char32_t ch) const;
+    QString cellText(const Cell& cell) const;
+    bool attachCombining(char32_t ch);
     void newLine();
     void reverseIndex();
     void carriageReturn();
@@ -199,6 +204,10 @@ private:
     int m_mousePressedBtn = -1; // last pressed button code (0/1/2), -1 if none
     QPoint m_lastMouseCell{-1, -1};
     char32_t m_lastChar = U' ';
+    int m_lastPutCx = -1;
+    int m_lastPutCy = -1;
+    int m_lastPutWidth = 0;
+    bool m_zwjPending = false; // next emoji joins previous cluster after U+200D
 
     int m_scrollTop = 0;
     int m_scrollBottom = 23;

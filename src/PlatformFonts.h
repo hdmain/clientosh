@@ -25,13 +25,25 @@ inline QFont clientoshPrepareMonoFont(const QString& family, int pointSize)
 {
     QFont f(family);
     f.setStyleHint(QFont::TypeWriter);
-    // Allow font merging so missing glyphs (Braille, symbols) can fall back on Linux.
+    // Allow font merging so missing glyphs (emoji, Braille, symbols) can fall back.
     // Cells are drawn at fixed positions, so fallback advance width is not critical.
     f.setStyleStrategy(QFont::PreferDefault);
     f.setFixedPitch(true);
     f.setKerning(false);
     f.setHintingPreference(QFont::PreferFullHinting);
     f.setPointSize(pointSize);
+    // Explicit emoji / symbol fallbacks (Qt merges these when the mono face lacks glyphs).
+    QStringList families;
+    families << family;
+#ifdef Q_OS_WIN
+    families << QStringLiteral("Segoe UI Emoji") << QStringLiteral("Segoe UI Symbol");
+#elif defined(Q_OS_MACOS)
+    families << QStringLiteral("Apple Color Emoji") << QStringLiteral("Apple Symbols");
+#else
+    families << QStringLiteral("Noto Color Emoji") << QStringLiteral("Noto Emoji")
+             << QStringLiteral("Emoji One") << QStringLiteral("Symbola");
+#endif
+    f.setFamilies(families);
     return f;
 }
 
