@@ -17,6 +17,8 @@
 #include <QVector>
 
 class SessionManager;
+class MultiExecPage;
+class TerminalWidget;
 class QStackedWidget;
 class QLineEdit;
 class QSpinBox;
@@ -65,6 +67,8 @@ public:
     void setAiAgentSettingsPage(QWidget* page);
     /** Persist Notes immediately (call on app exit). */
     void flushNotesOnExit();
+    TerminalWidget* broadcastTerminal(const QString& sessionId) const;
+    void applyBroadcastAppearance();
 
 signals:
     void openProfile(const SessionProfile& profile);
@@ -85,6 +89,7 @@ private:
         Notes,
         Logs,
         Proxy,
+        Broadcast,
         Settings,
         Form
     };
@@ -190,6 +195,7 @@ private:
     QToolButton* m_navNotes = nullptr;
     QToolButton* m_navLogs = nullptr;
     QToolButton* m_navProxy = nullptr;
+    QToolButton* m_navBroadcast = nullptr;
     QToolButton* m_navSettings = nullptr;
     QLabel* m_activeBadge = nullptr;
 
@@ -205,6 +211,7 @@ private:
     QWidget* m_notesPage = nullptr;
     QWidget* m_logsPage = nullptr;
     QWidget* m_proxyPage = nullptr;
+    MultiExecPage* m_broadcastPage = nullptr;
     QWidget* m_settingsPage = nullptr;
     QWidget* m_formPage = nullptr;
 

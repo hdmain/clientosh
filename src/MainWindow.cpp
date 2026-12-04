@@ -212,7 +212,10 @@ MainWindow::MainWindow(QWidget* parent)
                         // Replace the temporary startup message instead of leaving
                         // a stale "connecting..." line after the socket is ready.
                         term->appendOutput(QByteArray("\r\x1b[2Kconnected\r\n"));
-                        term->setFocus(Qt::OtherFocusReason);
+                        // Broadcast tiles keep focus on the shared prompt.
+                        if (!m_sessions->isDetached(id)) {
+                            term->setFocus(Qt::OtherFocusReason);
+                        }
                         term->scrollViewToBottom();
                         // After layout/paint, push the real cols/rows to the PTY.
                         const QPointer<TerminalWidget> termGuard(term);
@@ -809,7 +812,10 @@ void MainWindow::adjustAllTerminalFonts(int deltaOrAbsolute, bool absolute)
 
 TerminalWidget* MainWindow::findTerminal(const QString& id) const
 {
-    return qobject_cast<TerminalWidget*>(m_workspace->terminalWidget(id));
+    if (TerminalWidget* term = qobject_cast<TerminalWidget*>(m_workspace->terminalWidget(id))) {
+        return term;
+    }
+    return m_dashboard ? m_dashboard->broadcastTerminal(id) : nullptr;
 }
 
 void MainWindow::openOrFocusSession(const QString& id)
@@ -1274,6 +1280,48 @@ void MainWindow::applyTheme()
         "QListWidget#settingsNav::item:hover {"
         "  background: {{hoverBg}};"
         "  color: {{text}};"
+        "}"
+        "QListWidget#broadcastList {"
+        "  background: {{tableBg}};"
+        "  border: 1px solid {{border}};"
+        "  border-radius: 0;"
+        "  outline: none;"
+        "  padding: 2px;"
+        "}"
+        "QListWidget#broadcastList::item {"
+        "  color: {{text}};"
+        "  padding: 8px 10px;"
+        "  margin: 1px 0;"
+        "  border: none;"
+        "}"
+        "QListWidget#broadcastList::item:selected {"
+        "  background: {{selectedBg}};"
+        "  color: {{textBright}};"
+        "}"
+        "QListWidget#broadcastList::item:hover {"
+        "  background: {{hoverBg}};"
+        "}"
+        "QLineEdit#broadcastPrompt {"
+        "  padding: 8px 10px;"
+        "  font-family: Consolas, 'Cascadia Mono', monospace;"
+        "  font-size: 12px;"
+        "  min-height: 22px;"
+        "}"
+        "QLabel#broadcastPromptLabel {"
+        "  color: {{textBright}};"
+        "  font-family: Consolas, 'Cascadia Mono', monospace;"
+        "  font-size: 13px;"
+        "  font-weight: 600;"
+        "}"
+        "QFrame#broadcastPane {"
+        "  background: {{surfaceBg}};"
+        "  border: 1px solid {{border}};"
+        "}"
+        "QLabel#broadcastPaneTitle {"
+        "  color: {{textMuted}};"
+        "  font-size: 10px;"
+        "  padding: 3px 6px;"
+        "  background: {{sidebarBg}};"
         "}"
         "QWidget#settingsFooter {"
         "  background: {{windowBg}};"

@@ -1,4 +1,5 @@
 #include "DashboardPage.h"
+#include "MultiExecPage.h"
 #include "PlatformFonts.h"
 #include "version.h"
 #include "core/AppSettings.h"
@@ -615,6 +616,7 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
     m_navNotes = makeSidebarNav(QStringLiteral(":/icons/notes.svg"), QStringLiteral("Notes"), m_sidebar);
     m_navLogs = makeSidebarNav(QStringLiteral(":/icons/logs.svg"), QStringLiteral("Logs"), m_sidebar);
     m_navProxy = makeSidebarNav(QStringLiteral(":/icons/connect.svg"), QStringLiteral("Proxy"), m_sidebar);
+    m_navBroadcast = makeSidebarNav(QStringLiteral(":/icons/broadcast.svg"), QStringLiteral("Broadcast"), m_sidebar);
     m_navSettings = makeSidebarNav(QStringLiteral(":/icons/settings.svg"), QStringLiteral("Settings"), m_sidebar);
 
     m_navGroup->addButton(m_navHosts, static_cast<int>(NavPage::Hosts));
@@ -622,6 +624,7 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
     m_navGroup->addButton(m_navNotes, static_cast<int>(NavPage::Notes));
     m_navGroup->addButton(m_navLogs, static_cast<int>(NavPage::Logs));
     m_navGroup->addButton(m_navProxy, static_cast<int>(NavPage::Proxy));
+    m_navGroup->addButton(m_navBroadcast, static_cast<int>(NavPage::Broadcast));
     m_navGroup->addButton(m_navSettings, static_cast<int>(NavPage::Settings));
 
     sideLay->addWidget(m_navHosts);
@@ -644,6 +647,7 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
     sideLay->addWidget(m_navNotes);
     sideLay->addWidget(m_navLogs);
     sideLay->addWidget(m_navProxy);
+    sideLay->addWidget(m_navBroadcast);
     sideLay->addStretch(1);
     sideLay->addWidget(m_navSettings);
 
@@ -1024,6 +1028,10 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
         proxyOuter->addWidget(scroll);
         m_stack->addWidget(m_proxyPage);
     }
+
+    // ---- Broadcast (multi-host command fan-out) ----
+    m_broadcastPage = new MultiExecPage(m_sessions, this);
+    m_stack->addWidget(m_broadcastPage);
 
     // ---- Settings page (categorized) ----
     m_settingsPage = new QWidget;
@@ -3053,8 +3061,9 @@ void DashboardPage::updateTopBar()
 {
     const bool hosts = (m_currentNav == NavPage::Hosts);
     const bool form = (m_currentNav == NavPage::Form);
+    const bool broadcast = (m_currentNav == NavPage::Broadcast);
     m_searchEdit->setVisible(hosts);
-    m_newSessionBtn->setVisible(!form);
+    m_newSessionBtn->setVisible(!form && !broadcast);
 
     switch (m_currentNav) {
     case NavPage::Hosts:
@@ -3077,6 +3086,10 @@ void DashboardPage::updateTopBar()
     case NavPage::Proxy:
         m_pageTitle->setText(QStringLiteral("Proxy"));
         m_pageSub->setText(QStringLiteral("network routing for SSH, SFTP, and HTTP"));
+        break;
+    case NavPage::Broadcast:
+        m_pageTitle->setText(QStringLiteral("Broadcast"));
+        m_pageSub->setText(QStringLiteral("one prompt · many hosts"));
         break;
     case NavPage::Settings:
         m_pageTitle->setText(QStringLiteral("Settings"));
@@ -3124,6 +3137,13 @@ void DashboardPage::setNavPage(NavPage page)
         m_stack->setCurrentWidget(m_proxyPage);
         m_navProxy->setChecked(true);
         break;
+    case NavPage::Broadcast:
+        if (m_broadcastPage) {
+            m_broadcastPage->setProfiles(m_profiles);
+        }
+        m_stack->setCurrentWidget(m_broadcastPage);
+        m_navBroadcast->setChecked(true);
+        break;
     case NavPage::Settings:
         loadSettingsUi();
         m_stack->setCurrentWidget(m_settingsPage);
@@ -3158,6 +3178,21 @@ void DashboardPage::refresh()
 {
     m_profiles = loadProfiles();
     rebuildLists();
+    if (m_broadcastPage) {
+        m_broadcastPage->setProfiles(m_profiles);
+    }
+}
+
+TerminalWidget* DashboardPage::broadcastTerminal(const QString& sessionId) const
+{
+    return m_broadcastPage ? m_broadcastPage->terminalForSession(sessionId) : nullptr;
+}
+
+void DashboardPage::applyBroadcastAppearance()
+{
+    if (m_broadcastPage) {
+        m_broadcastPage->applyAppearanceToTerminals();
+    }
 }
 
 void DashboardPage::showHome()

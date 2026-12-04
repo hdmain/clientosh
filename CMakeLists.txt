@@ -350,6 +350,8 @@ add_executable(clientosh
     src/PaneFrame.cpp
     src/DashboardPage.h
     src/DashboardPage.cpp
+    src/MultiExecPage.h
+    src/MultiExecPage.cpp
     src/SessionWorkspace.h
     src/SessionWorkspace.cpp
     src/SessionChip.h
