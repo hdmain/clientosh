@@ -8,8 +8,7 @@ inline const char kClientoshPanelMime[] = "application/x-clientosh-panel";
 
 enum class PanelKind {
     Terminal,
-    Sftp,
-    Rdp
+    Sftp
 };
 
 enum class DockEdge {
@@ -33,8 +32,6 @@ struct PanelRef {
             return QStringLiteral("term:") + sessionId;
         case PanelKind::Sftp:
             return QStringLiteral("sftp:") + sessionId;
-        case PanelKind::Rdp:
-            return QStringLiteral("rdp:") + sessionId;
         }
         return {};
     }
@@ -44,8 +41,6 @@ struct PanelRef {
         switch (kind) {
         case PanelKind::Sftp:
             return QStringLiteral("sftp");
-        case PanelKind::Rdp:
-            return QStringLiteral("rdp");
         case PanelKind::Terminal:
         default:
             return QStringLiteral("term");
@@ -62,11 +57,6 @@ struct PanelRef {
         return {PanelKind::Sftp, sessionId};
     }
 
-    static PanelRef rdp(const QString& sessionId)
-    {
-        return {PanelKind::Rdp, sessionId};
-    }
-
     static PanelRef fromKey(const QString& key)
     {
         if (key.startsWith(QStringLiteral("term:"))) {
@@ -74,9 +64,6 @@ struct PanelRef {
         }
         if (key.startsWith(QStringLiteral("sftp:"))) {
             return sftp(key.mid(5));
-        }
-        if (key.startsWith(QStringLiteral("rdp:"))) {
-            return rdp(key.mid(4));
         }
         return {};
     }

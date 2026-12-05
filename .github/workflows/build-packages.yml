@@ -43,7 +43,6 @@ jobs:
       - name: Install MSYS2 dependencies
         uses: msys2/setup-msys2@v2
         with:
-          # FreeRDP is only packaged for UCRT64/clang* (no mingw64 binary).
           msystem: UCRT64
           update: true
           install: >-
@@ -53,7 +52,6 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-libssh
             mingw-w64-ucrt-x86_64-openssl
-            mingw-w64-ucrt-x86_64-freerdp
             mingw-w64-ucrt-x86_64-ntldd
 
       - name: Install pinned Qt 6.9.2 and MinGW 13.1
@@ -97,7 +95,7 @@ jobs:
         run: |
           # Deploy Qt plugins/DLLs first, then overlay MSYS2 deps. windeployqt ships
           # Qt MinGW's older libwinpthread which lacks clock_gettime64 required by
-          # current FFmpeg avutil (FreeRDP). MSYS2 copies must win last.
+          # current MSYS2 runtime DLLs. MSYS2 copies must win last.
           "$QT_BIN_DIR/windeployqt" --no-translations --release build-win/clientosh.exe
           ntldd -R build-win/clientosh.exe \
             | sed 's/\\/\//g' \
@@ -154,7 +152,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config dpkg-dev rpm \
-            qt6-base-dev libqt6svg6-dev libssh-dev libssl-dev freerdp3-dev \
+            qt6-base-dev libqt6svg6-dev libssh-dev libssl-dev \
             libgl1-mesa-dev libegl1-mesa-dev imagemagick libfuse2 file
 
       - name: Configure and build
@@ -290,7 +288,7 @@ jobs:
             archlinux/archlinux:base-devel \
           bash -e <<'EOF'
             pacman -Sy --noconfirm --needed \
-              qt6-base qt6-svg libssh openssl freerdp cmake ninja pkgconf
+              qt6-base qt6-svg libssh openssl cmake ninja pkgconf
             useradd -m builder
             chown -R builder:builder /work/packaging/arch
             runuser -u builder -- makepkg -sf --noconfirm
@@ -332,7 +330,7 @@ jobs:
       - name: Install dependencies
         run: |
           brew update
-          brew install qt libssh openssl@3 freerdp
+          brew install qt libssh openssl@3
 
       - name: Configure and build
         run: |

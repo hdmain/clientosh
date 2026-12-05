@@ -2,7 +2,6 @@
 #include "SessionChip.h"
 #include "SessionWorkspace.h"
 #include "SftpWindow.h"
-#include "RdpPane.h"
 #include "core/AppSettings.h"
 #include "core/SessionManager.h"
 #include "ui/Motion.h"
@@ -413,7 +412,7 @@ void TopNavBar::syncStatsProbe()
     const auto* live = m_sessions->session(id);
     const bool wantStats = AppSettings::showServerStats() && live && live->connected
                            && !live->profile.isTelnet() && !live->profile.isSerial()
-                           && !live->profile.isRdp() && !live->profile.isSftpOnly();
+                           && !live->profile.isSftpOnly();
 
     if (!wantStats) {
         if (!m_statsSessionId.isEmpty()) {
@@ -529,11 +528,6 @@ void TopNavBar::rebuildTabs()
             if (title.isEmpty()) {
                 title = QStringLiteral("sftp");
             }
-        } else if (ref.kind == PanelKind::Rdp) {
-            title = m_workspace->paneTitle(ref);
-            if (title.isEmpty()) {
-                title = QStringLiteral("rdp");
-            }
         } else {
             const auto* live = m_sessions->session(ref.sessionId);
             if (!live) {
@@ -569,6 +563,17 @@ void TopNavBar::showPanelContextMenu(const PanelRef& ref, const QPoint& globalPo
         return;
     }
     QMenu menu(this);
+
+    const bool canReconnect = ref.kind == PanelKind::Terminal && m_sessions
+                              && m_sessions->session(ref.sessionId);
+    if (canReconnect) {
+        auto* reconnect = menu.addAction(QStringLiteral("Reconnect"));
+        connect(reconnect, &QAction::triggered, this, [this, ref]() {
+            emit reconnectPanelRequested(ref);
+        });
+        menu.addSeparator();
+    }
+
     auto* save = menu.addAction(QStringLiteral("Save connection profile"));
     connect(save, &QAction::triggered, this, [this, ref]() {
         emit savePanelRequested(ref);
@@ -586,11 +591,6 @@ void TopNavBar::showPanelContextMenu(const PanelRef& ref, const QPoint& globalPo
         if (auto* sftp = qobject_cast<SftpWindow*>(m_workspace->sftpWidget(ref.sessionId))) {
             host = sftp->profile().host.trimmed();
             serial = sftp->profile().isSerial();
-        }
-    }
-    if (host.isEmpty() && ref.kind == PanelKind::Rdp) {
-        if (auto* rdp = qobject_cast<RdpPane*>(m_workspace->rdpWidget(ref.sessionId))) {
-            host = rdp->profile().host.trimmed();
         }
     }
     if (!host.isEmpty()) {

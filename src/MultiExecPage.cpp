@@ -278,7 +278,7 @@ void MultiExecPage::rebuildAvailableList()
     }
 
     for (const SessionProfile& p : m_profiles) {
-        if (!p.isTerminal() || p.isSftpOnly() || p.isRdp()) {
+        if (!p.isTerminal() || p.isSftpOnly()) {
             continue;
         }
         if (p.host.trimmed().isEmpty() && !p.isSerial()) {

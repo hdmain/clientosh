@@ -42,6 +42,7 @@ signals:
     void panelCloseRequested(const PanelRef& ref);
     void panelPreviewRequested(const PanelRef& ref);
     void savePanelRequested(const PanelRef& ref);
+    void reconnectPanelRequested(const PanelRef& ref);
     void sftpRequested();
     void xmodemRequested(const QString& sessionId);
     void alwaysOnTopToggled(bool on);
