@@ -104,10 +104,18 @@ SessionProfile profileFromCommand(const QJsonObject& request)
         return profile;
     }
 
+    // A saved profile carries credentials, so when the request names a user it
+    // must match that profile's user: otherwise "bob@host" would be sent with
+    // the password or key saved for "root@host".
+    const bool userSpecified = !serial && request.contains(QStringLiteral("user"));
+    const QString requestedUser = request.value(QStringLiteral("user")).toString().trimmed();
+
     const QVector<SessionProfile> savedProfiles = loadProfiles();
     for (const SessionProfile& saved : savedProfiles) {
         if (saved.host.compare(host, Qt::CaseInsensitive) == 0
-            && (serial || saved.port == port) && saved.connectionMode == mode) {
+            && (serial || saved.port == port) && saved.connectionMode == mode
+            && (!userSpecified || requestedUser.isEmpty()
+                || saved.user.trimmed().compare(requestedUser, Qt::CaseSensitive) == 0)) {
             profile = saved;
             break;
         }

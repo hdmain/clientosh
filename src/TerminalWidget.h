@@ -83,6 +83,8 @@ private:
         Csi,
         Osc,
         Charset,
+        StringSkip, // DCS / APC / PM / SOS payload, discarded until ST
+        EscSkip,    // ESC + intermediate (e.g. ESC # 8): swallow the final byte
     };
 
     enum class Charset {
@@ -239,6 +241,7 @@ private:
     int m_mainScrollBottom = 23;
 
     ParseState m_state = ParseState::Ground;
+    bool m_stringEsc = false; // previous byte in StringSkip was ESC
     QByteArray m_seq;
     QByteArray m_utf8Pending;
 

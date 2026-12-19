@@ -648,6 +648,7 @@ void TerminalWidget::clearTerminal()
 void TerminalWidget::resetTerminalState()
 {
     m_state = ParseState::Ground;
+    m_stringEsc = false;
     m_seq.clear();
     m_utf8Pending.clear();
     resetAttributes();
@@ -1522,6 +1523,8 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
     QByteArray numeric;
     bool isPrivate = false;
     bool isGt = false;
+    bool isLt = false;
+    bool isEq = false;
     for (unsigned char c : paramsRaw) {
         if (c == '?') {
             isPrivate = true;
@@ -1529,6 +1532,14 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
         }
         if (c == '>') {
             isGt = true;
+            continue;
+        }
+        if (c == '<') {
+            isLt = true;
+            continue;
+        }
+        if (c == '=') {
+            isEq = true;
             continue;
         }
         if (c == '!') {
@@ -1539,6 +1550,11 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
     const QVector<int> params = parseParams(numeric);
     const int p1 = params.isEmpty() ? 0 : params[0];
     const int n = (p1 == 0 ? 1 : p1);
+    // A private-parameter prefix (? > < =) gives a sequence a different
+    // meaning from the plain one with the same final byte (e.g. kitty keyboard
+    // "CSI > 1 u" vs. SCORC "CSI u"). Cases that only implement the plain form
+    // must ignore prefixed sequences.
+    const bool prefixed = isPrivate || isGt || isLt || isEq;
 
     auto cursorRowMin = [&]() { return m_originMode ? m_scrollTop : 0; };
     auto cursorRowMax = [&]() { return m_originMode ? m_scrollBottom : (m_rows - 1); };
@@ -1613,6 +1629,9 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
         break;
     }
     case 'r': {
+        if (prefixed) { // CSI ? Pm r is XTRESTORE, not DECSTBM
+            break;
+        }
         int top = 0;
         int bottom = m_rows - 1;
         if (!paramsRaw.isEmpty()) {
@@ -1636,7 +1655,7 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
         // CSI > Pp ; Pv m (xterm modifyOtherKeys, sent by Claude Code and
         // others) and CSI ? ... m are not SGR; applying them would e.g. turn
         // underline on for "> 4 ; 2 m".
-        if (!isGt && !isPrivate) {
+        if (!prefixed) {
             applySgr(parseSgrParams(numeric));
         }
         break;
@@ -1652,6 +1671,9 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
         break;
     }
     case 'c': { // DA — device attributes (ncurses probes this)
+        if (isEq || isLt || isPrivate) { // DA3 etc.: not supported
+            break;
+        }
         if (isGt) {
             // Secondary DA — report as xterm-ish VT220
             reply(QByteArray("\x1b[>0;276;0c"));
@@ -1729,10 +1751,18 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
         break;
     }
     case 's':
-        saveCursor();
+        if (!prefixed) { // CSI ? Pm s is XTSAVE, not SCOSC
+            saveCursor();
+        }
         break;
     case 'u':
-        restoreCursor();
+        if (isPrivate && !isGt && !isLt && !isEq) {
+            // Kitty keyboard protocol query: report "no flags" so the
+            // application knows the protocol is unsupported and stops waiting.
+            reply(QByteArray("\x1b[?0u"));
+        } else if (!prefixed) {
+            restoreCursor();
+        }
         break;
     case '@': {
         const int count = qMin(n, m_cols - m_cx);
@@ -1874,6 +1904,16 @@ void TerminalWidget::feedByte(unsigned char byte)
             m_seq.clear();
             return;
         }
+        if (byte == 'P' || byte == '_' || byte == '^' || byte == 'X') {
+            // DCS / APC / PM / SOS: the payload is not for the screen.
+            m_state = ParseState::StringSkip;
+            m_stringEsc = false;
+            return;
+        }
+        if (byte == '#' || byte == ' ') {
+            m_state = ParseState::EscSkip;
+            return;
+        }
         if (byte == 'c') {
             clearTerminal();
             m_state = ParseState::Ground;
@@ -1953,6 +1993,29 @@ void TerminalWidget::feedByte(unsigned char byte)
         if (m_seq.size() < 1024) {
             m_seq.append(static_cast<char>(byte));
         }
+        return;
+
+    case ParseState::StringSkip:
+        if (m_stringEsc) {
+            m_stringEsc = false;
+            if (byte == '\\') { // ST
+                m_state = ParseState::Ground;
+            } else {
+                // ESC started a new sequence: leave the string and reprocess.
+                m_state = ParseState::Escape;
+                feedByte(byte);
+            }
+            return;
+        }
+        if (byte == 0x1b) {
+            m_stringEsc = true;
+        } else if (byte == 0x18 || byte == 0x1a) { // CAN / SUB abort the string
+            m_state = ParseState::Ground;
+        }
+        return;
+
+    case ParseState::EscSkip:
+        m_state = ParseState::Ground;
         return;
 
     case ParseState::Charset: {
