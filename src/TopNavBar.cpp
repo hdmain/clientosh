@@ -571,6 +571,15 @@ void TopNavBar::showPanelContextMenu(const PanelRef& ref, const QPoint& globalPo
         connect(reconnect, &QAction::triggered, this, [this, ref]() {
             emit reconnectPanelRequested(ref);
         });
+
+        // A serial port can only be opened once, so it cannot be duplicated.
+        const auto* live = m_sessions->session(ref.sessionId);
+        if (live && !live->profile.isSerial()) {
+            auto* duplicate = menu.addAction(QStringLiteral("Duplicate session"));
+            connect(duplicate, &QAction::triggered, this, [this, ref]() {
+                emit duplicatePanelRequested(ref);
+            });
+        }
         menu.addSeparator();
     }
 

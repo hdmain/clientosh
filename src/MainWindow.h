@@ -56,6 +56,7 @@ private:
     void closePanel(const PanelRef& ref);
     void savePanelProfile(const PanelRef& ref);
     void reconnectPanel(const PanelRef& ref);
+    void duplicatePanel(const PanelRef& ref);
     void closeLiveSession(const QString& id);
     void openSftp(const QString& id);
     void openStandaloneSftp(const SessionProfile& profile);

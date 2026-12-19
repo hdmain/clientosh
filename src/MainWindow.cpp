@@ -150,6 +150,7 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_topNav, &TopNavBar::panelCloseRequested, this, &MainWindow::closePanel);
     connect(m_topNav, &TopNavBar::savePanelRequested, this, &MainWindow::savePanelProfile);
     connect(m_topNav, &TopNavBar::reconnectPanelRequested, this, &MainWindow::reconnectPanel);
+    connect(m_topNav, &TopNavBar::duplicatePanelRequested, this, &MainWindow::duplicatePanel);
     connect(m_topNav, &TopNavBar::xmodemRequested, this,
             [this](const QString& id) { startXmodemTransfer(id); });
     connect(m_topNav, &TopNavBar::panelPreviewRequested, this, [this](const PanelRef& ref) {
@@ -977,6 +978,20 @@ void MainWindow::reconnectPanel(const PanelRef& ref)
         m_topNav->refresh();
         return;
     }
+}
+
+void MainWindow::duplicatePanel(const PanelRef& ref)
+{
+    if (!ref.isValid() || ref.kind != PanelKind::Terminal) {
+        return;
+    }
+    const auto* live = m_sessions->session(ref.sessionId);
+    if (!live || live->profile.isSerial()) {
+        return;
+    }
+    // Copy first: opening a session can reallocate the manager's bookkeeping.
+    const SessionProfile profile = live->profile;
+    beginTerminalSession(profile, false);
 }
 
 void MainWindow::closeLiveSession(const QString& id)
