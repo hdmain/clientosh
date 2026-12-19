@@ -57,6 +57,36 @@ QVector<int> parseParams(const QByteArray& params)
     return out;
 }
 
+// SGR parameters with ':' sub-parameters. 38/48 colon forms are flattened (the
+// existing colour code understands them); 4:N (underline style) collapses to
+// 4 / 24 and 58:... (underline colour) is dropped, so their sub-parameters are
+// never misread as standalone SGR codes (e.g. 58:5:4 turning on underline).
+QVector<int> parseSgrParams(const QByteArray& params)
+{
+    QVector<int> out;
+    if (params.isEmpty()) {
+        out.append(0);
+        return out;
+    }
+    const QList<QByteArray> groups = params.split(';');
+    for (const QByteArray& group : groups) {
+        if (!group.contains(':')) {
+            out.append(group.isEmpty() ? 0 : group.toInt());
+            continue;
+        }
+        const QVector<int> sub = parseParams(group);
+        const int head = sub.value(0);
+        if (head == 4) {
+            out.append(sub.value(1) == 0 ? 24 : 4);
+        } else if (head == 58) {
+            // underline colour: ignored
+        } else {
+            out += sub;
+        }
+    }
+    return out;
+}
+
 int utf8ExpectedLength(unsigned char lead)
 {
     if (lead < 0x80) {
@@ -1444,6 +1474,14 @@ void TerminalWidget::applySgr(const QVector<int>& params)
                 }
                 m_attr.fg = qRgb(qBound(0, r, 255), qBound(0, g, 255), qBound(0, b, 255));
             }
+        } else if (p == 58) {
+            // Underline colour (58;5;N or 58;2;R;G;B): not supported, but its
+            // arguments must be skipped, not interpreted as SGR codes.
+            if (i + 1 < params.size() && params[i + 1] == 5) {
+                i += 2;
+            } else if (i + 1 < params.size() && params[i + 1] == 2) {
+                i += 4;
+            }
         } else if (p == 39) {
             m_attr.fg = m_defaultFg.rgb();
         } else if (p >= 40 && p <= 47) {
@@ -1595,7 +1633,12 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
         break;
     }
     case 'm':
-        applySgr(params);
+        // CSI > Pp ; Pv m (xterm modifyOtherKeys, sent by Claude Code and
+        // others) and CSI ? ... m are not SGR; applying them would e.g. turn
+        // underline on for "> 4 ; 2 m".
+        if (!isGt && !isPrivate) {
+            applySgr(parseSgrParams(numeric));
+        }
         break;
     case 'n': { // DSR
         if (isPrivate && p1 == 6) {
