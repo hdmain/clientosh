@@ -43,6 +43,8 @@ signals:
 private:
     bool authenticate(const SessionProfile& profile, QString* errorOut);
     void cleanup();
+    void openSession();
+    void scheduleReconnect();
     bool ensureConnected(QString* errorOut);
     QByteArray execCommand(const char* command, QString* errorOut);
 
@@ -50,6 +52,8 @@ private:
     bool m_connected = false;
     QTimer* m_timer = nullptr;
     SshProxyTunnel m_proxyTunnel;
+    SessionProfile m_profile;
+    int m_reconnectsLeft = 0;
 
     bool m_havePrevCpu = false;
     quint64 m_prevIdle = 0;

@@ -209,6 +209,10 @@ add_executable(clientosh
     src/core/KeyringAdapter.cpp
     src/core/NetworkProxyManager.h
     src/core/NetworkProxyManager.cpp
+    src/core/HostKeyStore.h
+    src/core/HostKeyStore.cpp
+    src/core/HostKeyVerifier.h
+    src/core/HostKeyVerifier.cpp
     src/core/VaultManager.h
     src/core/VaultManager.cpp
     src/core/CliLaunch.h
@@ -264,6 +268,8 @@ add_executable(clientosh
     src/ui/PasswordReveal.cpp
     src/ui/NotesMarkdown.h
     src/ui/NotesMarkdown.cpp
+    src/ui/HostKeyDialog.h
+    src/ui/HostKeyDialog.cpp
     resources.qrc
     $<$<BOOL:${WIN32}>:${CLIENTOSH_GENERATED_DIR}/clientosh.rc>
 )
@@ -373,6 +379,48 @@ if(BUILD_TESTING)
         target_link_libraries(clientosh_vault_fallback_test PRIVATE advapi32)
     endif()
     add_test(NAME vault_file_fallback COMMAND clientosh_vault_fallback_test)
+
+    add_executable(clientosh_cli_launch_test
+        tests/CliLaunchTest.cpp
+        src/core/CliLaunch.cpp
+        src/core/CryptoEngine.cpp
+        src/core/KeyringAdapter.cpp
+        src/core/VaultManager.cpp
+        src/platform/ConsoleAttach.cpp
+    )
+    target_include_directories(clientosh_cli_launch_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+        ${CMAKE_CURRENT_BINARY_DIR}
+    )
+    target_link_libraries(clientosh_cli_launch_test PRIVATE
+        Qt6::Core Qt6::Gui
+        ${CLIENTOSH_OPENSSL_TARGET}
+    )
+    if(APPLE)
+        target_link_libraries(clientosh_cli_launch_test PRIVATE
+            "-framework Security" "-framework IOKit" "-framework CoreFoundation")
+    elseif(WIN32)
+        target_link_libraries(clientosh_cli_launch_test PRIVATE advapi32)
+    endif()
+    add_test(NAME cli_launch COMMAND clientosh_cli_launch_test)
+
+    add_executable(clientosh_host_key_test
+        tests/HostKeyStoreTest.cpp
+        src/core/HostKeyStore.cpp
+    )
+    target_include_directories(clientosh_host_key_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    )
+    target_link_libraries(clientosh_host_key_test PRIVATE Qt6::Core)
+    add_test(NAME host_key_store COMMAND clientosh_host_key_test)
+
+    # The tests rely on assert(), which Release builds would compile out.
+    foreach(test_target clientosh_xmodem_sender_test clientosh_profile_auth_test
+            clientosh_vault_fallback_test clientosh_cli_launch_test clientosh_host_key_test)
+        target_compile_options(${test_target} PRIVATE
+            $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+    endforeach()
 endif()
 
 if(APPLE)

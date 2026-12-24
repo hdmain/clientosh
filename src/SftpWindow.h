@@ -122,6 +122,10 @@ private:
     QLabel* m_status = nullptr;
 
     bool m_browseBusy = false;
+    int m_pendingDeletes = 0; // removePath calls still running
+    QStringList m_deleteErrors;
+    QString m_renameFrom; // edited file whose rename has not been confirmed yet
+    QString m_renameTo;
     bool m_cancelling = false;
 
     QStringList m_transferQueue;
@@ -137,6 +141,7 @@ private:
     QFileSystemWatcher* m_fileWatcher = nullptr;
     QTimer* m_syncTimer = nullptr;
     QHash<QString, EditedRemoteFile> m_editedFiles;
+    QDateTime m_uploadingMtime; // timestamp of the local copy being auto-uploaded
 
     // When a transferFinished lands, route it according to what it was for.
     // transferFinished carries only (ok, message) — no path — so we remember
@@ -160,5 +165,7 @@ private:
                             SessionProfile sourceProfile,
                             const QString& destDir);
     void cleanupXfer();
+    void resetProgressUi();
+    void discardEditedCopy(const EditedRemoteFile& file);
     QString dropDirForPos(const QPoint& windowPos) const;
 };

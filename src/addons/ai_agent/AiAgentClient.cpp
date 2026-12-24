@@ -42,6 +42,8 @@ void AiAgentClient::abort()
     m_sseCarry.clear();
     m_assembled.clear();
     m_assembledReasoning.clear();
+    m_nonSse.clear();
+    m_streamError.clear();
     m_sawStreamEvent = false;
     reply->abort();
     reply->deleteLater();
@@ -67,6 +69,8 @@ void AiAgentClient::chat(const QVector<AiChatMessage>& messages)
     m_sseCarry.clear();
     m_assembled.clear();
     m_assembledReasoning.clear();
+    m_nonSse.clear();
+    m_streamError.clear();
     m_sawStreamEvent = false;
 
     emit contextTokensChanged(estimateTokens(messages));
@@ -142,8 +146,12 @@ void AiAgentClient::processSseBuffer()
                 payload = payload.mid(1);
             }
             handleSseDataLine(payload);
+        } else if (!m_sawStreamEvent && m_nonSse.size() < 4 * 1024 * 1024) {
+            // event:/id:/comment lines are harmless here; a pretty-printed JSON
+            // body from a non-streaming gateway must not be lost.
+            m_nonSse += line;
+            m_nonSse += '\n';
         }
-        // ignore event:/id:/comment lines
     }
 }
 
@@ -160,6 +168,14 @@ void AiAgentClient::handleSseDataLine(const QByteArray& dataLine)
     m_sawStreamEvent = true;
 
     const QJsonObject root = doc.object();
+    const QJsonValue error = root.value(QStringLiteral("error"));
+    if (error.isObject() || error.isString()) {
+        m_streamError = error.isString() ? error.toString()
+                                         : error.toObject().value(QStringLiteral("message")).toString();
+        if (m_streamError.isEmpty()) {
+            m_streamError = QStringLiteral("The provider reported an error.");
+        }
+    }
     const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
     if (choices.isEmpty()) {
         return;
@@ -251,7 +267,8 @@ void AiAgentClient::onFinished()
     }
 
     // Leftover bytes that weren't consumed as SSE (non-stream JSON body).
-    QByteArray leftover = m_sseCarry;
+    QByteArray leftover = m_nonSse + m_sseCarry;
+    m_nonSse.clear();
     m_sseCarry.clear();
     // Also anything still unread (usually empty after readyRead).
     leftover += reply->readAll();
@@ -265,6 +282,16 @@ void AiAgentClient::onFinished()
             err += QStringLiteral("\n") + QString::fromUtf8(leftover.left(400));
         }
         emit failed(err);
+        return;
+    }
+
+    if (!m_streamError.isEmpty()) {
+        emit failed(m_streamError);
+        return;
+    }
+    if (reply->error() != QNetworkReply::NoError) {
+        // The stream broke off: a truncated answer must not be acted upon.
+        emit failed(QStringLiteral("The response was interrupted: %1").arg(reply->errorString()));
         return;
     }
 

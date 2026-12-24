@@ -13,9 +13,12 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPaintEvent>
+#include <QPointer>
 #include <QPushButton>
 #include <QToolButton>
 #include <QVariantAnimation>
+
+bool SessionChip::s_dragActive = false;
 
 SessionChip::SessionChip(const PanelRef& ref, const QString& title, bool active, QWidget* parent)
     : QFrame(parent)
@@ -215,12 +218,19 @@ void SessionChip::startDrag()
         mime->setData(QLatin1String(kClientoshSessionMime), m_ref.sessionId.toUtf8());
     }
 
+    // QDrag::exec() runs an event loop; the tab strip must not rebuild (and
+    // delete this chip) until it returns.
+    QPointer<SessionChip> self(this);
     auto* drag = new QDrag(this);
     drag->setMimeData(mime);
     drag->setPixmap(grab());
     drag->setHotSpot(QPoint(qMax(0, width() / 2), qMax(0, height() / 2)));
+    s_dragActive = true;
     drag->exec(Qt::MoveAction);
-    emit dragFinished();
+    s_dragActive = false;
+    if (self) {
+        emit dragFinished();
+    }
 }
 
 void SessionChip::dragEnterEvent(QDragEnterEvent* event)

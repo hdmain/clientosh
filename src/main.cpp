@@ -176,6 +176,35 @@ void focusMainWindow(MainWindow& window)
     window.activateWindow();
 }
 
+/** Owns the process-wide socket and libssh state. */
+class NetworkRuntime
+{
+public:
+    NetworkRuntime()
+    {
+#ifdef Q_OS_WIN
+        WSADATA wsaData;
+        WSAStartup(MAKEWORD(2, 2), &wsaData);
+#endif
+    }
+    ~NetworkRuntime()
+    {
+        if (m_ssh) {
+            ssh_finalize();
+        }
+#ifdef Q_OS_WIN
+        WSACleanup();
+#endif
+    }
+    NetworkRuntime(const NetworkRuntime&) = delete;
+    NetworkRuntime& operator=(const NetworkRuntime&) = delete;
+
+    void initSsh() { m_ssh = ssh_init() == SSH_OK; }
+
+private:
+    bool m_ssh = false;
+};
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -183,10 +212,9 @@ int main(int argc, char* argv[])
     // File-backed settings (INI) — must run before any QSettings() usage.
     AppSettings::configureFileStorage();
 
-#ifdef Q_OS_WIN
-    WSADATA wsaData;
-    WSAStartup(MAKEWORD(2, 2), &wsaData);
-#endif
+    // Declared before the application and the window so it is torn down after them:
+    // their destructors still close live SSH sessions.
+    NetworkRuntime network;
 
     CliLaunch::Request cliRequest;
     bool cliConnect = false;
@@ -196,9 +224,6 @@ int main(int argc, char* argv[])
         const int headlessCode =
             CliLaunch::runHeadlessPhase(argc, argv, &cliRequest, &cliConnect, &verbose);
         if (headlessCode >= 0) {
-#ifdef Q_OS_WIN
-            WSACleanup();
-#endif
             return headlessCode;
         }
     }
@@ -206,13 +231,10 @@ int main(int argc, char* argv[])
     const QJsonObject commandLineRequest = cliConnect ? commandFromCliRequest(cliRequest) : QJsonObject();
 
     if (forwardCommand(commandLineRequest)) {
-#ifdef Q_OS_WIN
-        WSACleanup();
-#endif
         return 0;
     }
 
-    ssh_init();
+    network.initSsh();
 
     QApplication::setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
 
@@ -232,10 +254,6 @@ int main(int argc, char* argv[])
     bool ownsCommandServer = commandServer.listen(commandServerName());
     if (!ownsCommandServer && !commandLineRequest.isEmpty()
         && forwardCommand(commandLineRequest)) {
-        ssh_finalize();
-#ifdef Q_OS_WIN
-        WSACleanup();
-#endif
         return 0;
     }
     if (!ownsCommandServer) {
@@ -283,19 +301,13 @@ int main(int argc, char* argv[])
     }
 
     if (cliConnect) {
-        const SessionProfile profile = cliRequest.profile;
+        // Same path as a forwarded command, so saved credentials apply here too.
+        const SessionProfile profile = profileFromCommand(commandLineRequest);
         const bool withSftp = cliRequest.openSftpWithSsh;
         QTimer::singleShot(0, &window, [&window, profile, withSftp]() {
             window.launchFromCli(profile, withSftp);
         });
     }
 
-    const int code = app.exec();
-
-    ssh_finalize();
-
-#ifdef Q_OS_WIN
-    WSACleanup();
-#endif
-    return code;
+    return app.exec();
 }

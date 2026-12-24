@@ -15,6 +15,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPaintEvent>
+#include <QPointer>
 #include <QResizeEvent>
 #include <QToolButton>
 #include <QVariantAnimation>
@@ -232,12 +233,15 @@ void PaneFrame::startHeaderDrag()
         mime->setData(QLatin1String(kClientoshSessionMime), m_ref.sessionId.toUtf8());
     }
 
+    QPointer<PaneFrame> self(this); // the session may close during the drag
     auto* drag = new QDrag(this);
     drag->setMimeData(mime);
     drag->setPixmap(m_header->grab());
     drag->setHotSpot(QPoint(qMax(0, m_header->width() / 2), qMax(0, m_header->height() / 2)));
     drag->exec(Qt::MoveAction);
-    emit headerDragFinished();
+    if (self) {
+        emit headerDragFinished();
+    }
 }
 
 bool PaneFrame::eventFilter(QObject* watched, QEvent* event)

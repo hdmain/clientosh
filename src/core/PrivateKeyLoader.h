@@ -6,6 +6,8 @@
 #include <libssh/libssh.h>
 
 #include <QByteArray>
+#include <QDir>
+#include <QFile>
 #include <QString>
 
 /**
@@ -64,15 +66,34 @@ inline bool loadProfilePrivateKey(const SessionProfile& profile, ssh_key* keyOut
 
     const QString keyPath = profile.privateKeyPath.trimmed();
     if (!keyPath.isEmpty()) {
+        // Read through Qt: libssh opens files with the ANSI API on Windows and fails
+        // on paths with non-ASCII characters.
+        QString resolved = keyPath;
+        if (resolved == QLatin1String("~") || resolved.startsWith(QLatin1String("~/"))
+            || resolved.startsWith(QLatin1String("~\\"))) {
+            resolved = QDir::homePath() + resolved.mid(1);
+        }
+        QFile file(resolved);
+        if (!file.open(QIODevice::ReadOnly)) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("cannot read private key \"%1\": %2")
+                                .arg(keyPath, file.errorString());
+            }
+            return false;
+        }
+        QByteArray pem = file.read(1024 * 1024); // far above any real key size
+        file.close();
+
         ssh_key privkey = nullptr;
-        const QByteArray path = keyPath.toUtf8();
         QByteArray passphrase = profile.keyPassphrase.toUtf8();
         const char* passPtr = passphrase.isEmpty() ? nullptr : passphrase.constData();
-        const int rc = ssh_pki_import_privkey_file(path.constData(), passPtr, nullptr, nullptr, &privkey);
+        const int rc = ssh_pki_import_privkey_base64(pem.constData(), passPtr, nullptr, nullptr, &privkey);
         passphrase.fill('\0');
+        pem.fill('\0');
         if (rc != SSH_OK || !privkey) {
             if (errorOut) {
-                *errorOut = QStringLiteral("failed to load private key \"%1\"").arg(keyPath);
+                *errorOut = QStringLiteral("failed to load private key \"%1\" (wrong passphrase or unsupported format)")
+                                .arg(keyPath);
             }
             return false;
         }

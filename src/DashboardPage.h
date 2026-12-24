@@ -63,6 +63,8 @@ public:
     AddonHost* addonHost() const { return m_addonHost; }
     /** Bind host context used for QPluginLoader addons (call once from MainWindow). */
     void bindAddonHostContext(AddonHostContext* context);
+    /** Unload every addon while the main window is still intact. */
+    void shutdownAddons();
     /** Insert/remove the AI agent settings category (null clears). */
     void setAiAgentSettingsPage(QWidget* page);
     /** Persist Notes immediately (call on app exit). */
@@ -175,6 +177,10 @@ private:
     void loadNotesFromVault(bool force = false);
     void saveNotesToVault();
     void flushNotesToVault(bool triggerSync);
+    /** Record a local change and upload it soon. Call after every successful save. */
+    void scheduleSyncPush();
+    /** Drop vault secrets and tags of a profile that no longer exists. */
+    void forgetDeletedProfile(const QString& profileId);
     void setNotesSavingState(bool saving);
     void showNotesContextMenu(const QPoint& localPos);
     void applyNotesCharFormat(const QTextCharFormat& format);

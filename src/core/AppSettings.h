@@ -18,8 +18,8 @@ namespace AppSettings {
  * Windows registry. Safe to call before QApplication exists.
  *
  * Migrates non-secret NativeFormat settings once when the INI is empty.
- * Always strips leftover plaintext passwords / passphrases from both stores —
- * secrets belong only in the encrypted vault (dbvault), never in INI/registry.
+ * Secrets are never copied: they belong only in the encrypted vault (dbvault), and
+ * loadProfiles() migrates and then strips any leftovers from INI/registry.
  */
 inline bool isSecretSettingsKey(const QString& key)
 {
@@ -30,43 +30,6 @@ inline bool isSecretSettingsKey(const QString& key)
         || lower.endsWith(QLatin1String("\\password"))
         || lower.endsWith(QLatin1String("/keypassphrase"))
         || lower.endsWith(QLatin1String("\\keypassphrase"));
-}
-
-inline void purgePlaintextSecrets(QSettings& s)
-{
-    const QStringList keys = s.allKeys();
-    bool changed = false;
-    for (const QString& key : keys) {
-        if (!isSecretSettingsKey(key)) {
-            continue;
-        }
-        s.remove(key);
-        changed = true;
-    }
-    // Legacy profile array must not live beside the vault — wipe the whole group.
-    if (s.childGroups().contains(QLatin1String("profiles"))
-        || keys.contains(QLatin1String("profiles/size"))
-        || !s.value(QLatin1String("profiles/size")).isNull()) {
-        s.beginGroup(QLatin1String("profiles"));
-        s.remove(QString());
-        s.endGroup();
-        s.remove(QLatin1String("profiles"));
-        changed = true;
-    }
-    if (changed) {
-        s.sync();
-    }
-}
-
-inline void purgeAllPlaintextSecrets()
-{
-    QSettings ini(QSettings::IniFormat, QSettings::UserScope,
-                  QStringLiteral("clientosh"), QStringLiteral("clientosh"));
-    purgePlaintextSecrets(ini);
-
-    QSettings native(QSettings::NativeFormat, QSettings::UserScope,
-                     QStringLiteral("clientosh"), QStringLiteral("clientosh"));
-    purgePlaintextSecrets(native);
 }
 
 inline void configureFileStorage()
@@ -99,8 +62,8 @@ inline void configureFileStorage()
         ini.sync();
     }
 
-    // Always scrub leftover plaintext passwords from INI + Native stores.
-    purgeAllPlaintextSecrets();
+    // Leftover plaintext passwords are not scrubbed here: loadProfiles() has to move
+    // them into the vault first, and wipes both stores once that has succeeded.
 }
 
 inline constexpr const char* kSavePasswordDefault = "settings/savePasswordDefault";

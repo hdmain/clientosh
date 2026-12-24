@@ -1,5 +1,6 @@
 #include "SshSession.h"
 
+#include "HostKeyVerifier.h"
 #include "NetworkProxyManager.h"
 #include "PrivateKeyLoader.h"
 #include "SshPasswordAuth.h"
@@ -166,7 +167,8 @@ void SshSession::connectTo(const QString& host,
         // Keep m_cols/m_rows from resizePty() — do not reset size here.
         m_resizePending = false;
 
-        if (isRunning()) {
+        // Not isRunning(): the thread may be past its last restart check already.
+        if (m_active) {
             // Soft-restart: abort current attempt and reconnect with new params.
             m_restartRequested = true;
             m_stopRequested = true;
@@ -174,11 +176,13 @@ void SshSession::connectTo(const QString& host,
         } else {
             m_stopRequested = false;
             m_restartRequested = false;
+            m_active = true;
             needStart = true;
         }
     }
 
     if (needStart) {
+        wait(); // a previous run may still be returning; start() would be ignored
         start();
     }
 }
@@ -320,247 +324,282 @@ bool SshSession::authenticate(const QString& password,
     return false;
 }
 
-void SshSession::run()
+void SshSession::runAttempt()
 {
-    for (;;) {
-        QString host;
-        QString user;
-        QString password;
-        QString privateKeyPath;
-        QString privateKeyId;
-        QString keyPassphrase;
-        AuthMethod authMethod = AuthMethod::Password;
-        int port = 22;
-        int cols = 80;
-        int rows = 24;
+    QString host;
+    QString user;
+    QString password;
+    QString privateKeyPath;
+    QString privateKeyId;
+    QString keyPassphrase;
+    AuthMethod authMethod = AuthMethod::Password;
+    int port = 22;
+    int cols = 80;
+    int rows = 24;
 
-        {
-            QMutexLocker lock(&m_mutex);
-            host = m_host;
-            user = m_user;
-            password = m_password;
-            privateKeyPath = m_privateKeyPath;
-            privateKeyId = m_privateKeyId;
-            keyPassphrase = m_keyPassphrase;
-            authMethod = m_authMethod;
-            port = m_port;
-            cols = m_cols;
-            rows = m_rows;
-            m_stopRequested = false;
-            m_restartRequested = false;
-            m_connected = false;
-        }
+    {
+        QMutexLocker lock(&m_mutex);
+        host = m_host;
+        user = m_user;
+        password = m_password;
+        privateKeyPath = m_privateKeyPath;
+        privateKeyId = m_privateKeyId;
+        keyPassphrase = m_keyPassphrase;
+        authMethod = m_authMethod;
+        port = m_port;
+        cols = m_cols;
+        rows = m_rows;
+        // m_stopRequested is not reset here: a disconnect that arrives before the
+        // thread gets going must not be lost.
+        m_connected = false;
+    }
 
-        emit statusChanged(QStringLiteral("connecting to %1:%2...").arg(host).arg(port));
+    emit statusChanged(QStringLiteral("connecting to %1:%2...").arg(host).arg(port));
 
-        ssh_session session = ssh_new();
-        if (!session) {
-            emit errorOccurred(QStringLiteral("failed to create ssh session"));
-            break;
-        }
+    ssh_session session = ssh_new();
+    if (!session) {
+        emit errorOccurred(QStringLiteral("failed to create ssh session"));
+        return;
+    }
 
-        {
-            QMutexLocker lock(&m_mutex);
-            m_session = session;
-        }
+    {
+        QMutexLocker lock(&m_mutex);
+        m_session = session;
+    }
 
-        ssh_options_set(session, SSH_OPTIONS_HOST, host.toUtf8().constData());
-        ssh_options_set(session, SSH_OPTIONS_PORT, &port);
-        ssh_options_set(session, SSH_OPTIONS_USER, user.toUtf8().constData());
-        long timeoutSec = 12;
-        ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeoutSec);
-        ssh_options_set(session, SSH_OPTIONS_KEY_EXCHANGE, kClassicKeyExchange);
+    ssh_options_set(session, SSH_OPTIONS_HOST, host.toUtf8().constData());
+    ssh_options_set(session, SSH_OPTIONS_PORT, &port);
+    ssh_options_set(session, SSH_OPTIONS_USER, user.toUtf8().constData());
+    long timeoutSec = 12;
+    ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeoutSec);
+    ssh_options_set(session, SSH_OPTIONS_KEY_EXCHANGE, kClassicKeyExchange);
+    HostKeyVerifier::prepare(session, host, port);
 
-        int strict = 0;
-        ssh_options_set(session, SSH_OPTIONS_STRICTHOSTKEYCHECK, &strict);
-
-        m_proxyTunnel = {};
-        QString tunnelError;
-        if (!NetworkProxy::openSshTunnel(host, port, &m_proxyTunnel, &tunnelError)) {
-            cleanup();
+    m_proxyTunnel = {};
+    QString tunnelError;
+    if (!NetworkProxy::openSshTunnel(host, port, &m_proxyTunnel, &tunnelError,
+                                     [this]() { return stopRequested(); })) {
+        const bool cancelled = stopRequested();
+        cleanup();
+        if (!cancelled) {
             emit errorOccurred(tunnelError);
-            break;
         }
-        if (m_proxyTunnel.socket) {
-            NetworkProxy::applyTunnelToSshSession(session, m_proxyTunnel);
-        }
+        return;
+    }
 
-        if (stopRequested()) {
-            cleanup();
-            break;
-        }
+    if (stopRequested()) {
+        cleanup();
+        return;
+    }
+    if (m_proxyTunnel.socket) {
+        NetworkProxy::applyTunnelToSshSession(session, m_proxyTunnel);
+    }
 
-        if (ssh_connect(session) != SSH_OK) {
+    if (ssh_connect(session) != SSH_OK) {
+        const bool cancelled = stopRequested();
+        const QString err = NetworkProxy::sshConnectErrorMessage(session);
+        cleanup();
+        if (!cancelled) {
+            emit errorOccurred(QStringLiteral("connect failed: %1").arg(err));
+        }
+        return;
+    }
+
+    {
+        QString keyError;
+        if (!HostKeyVerifier::instance()->verify(session, host, port, &keyError,
+                                                 [this]() { return stopRequested(); })) {
             const bool cancelled = stopRequested();
-            const QString err = NetworkProxy::sshConnectErrorMessage(session);
             cleanup();
             if (!cancelled) {
-                emit errorOccurred(QStringLiteral("connect failed: %1").arg(err));
+                emit errorOccurred(keyError);
             }
-            goto after_attempt;
+            return;
         }
+    }
 
-        emit systemDetected(detectSystemFromBanner(session));
+    emit systemDetected(detectSystemFromBanner(session));
 
-        if (stopRequested()) {
+    if (stopRequested()) {
+        cleanup();
+        return;
+    }
+
+    {
+        QString authError;
+        if (!authenticate(password, privateKeyPath, privateKeyId, keyPassphrase,
+                          authMethod, &authError)) {
+            const bool cancelled = stopRequested();
             cleanup();
-            goto after_attempt;
-        }
-
-        {
-            QString authError;
-            if (!authenticate(password, privateKeyPath, privateKeyId, keyPassphrase,
-                              authMethod, &authError)) {
-                const bool cancelled = stopRequested();
-                cleanup();
-                if (!cancelled) {
-                    emit errorOccurred(authError.isEmpty()
-                                           ? QStringLiteral("authentication cancelled")
-                                           : authError);
-                }
-                goto after_attempt;
+            if (!cancelled) {
+                emit errorOccurred(authError.isEmpty()
+                                       ? QStringLiteral("authentication cancelled")
+                                       : authError);
             }
+            return;
         }
+    }
 
-        if (stopRequested()) {
-            cleanup();
-            goto after_attempt;
-        }
+    if (stopRequested()) {
+        cleanup();
+        return;
+    }
 
-        m_channel = ssh_channel_new(session);
-        if (!m_channel) {
-            cleanup();
-            emit errorOccurred(QStringLiteral("failed to create channel"));
-            goto after_attempt;
-        }
+    m_channel = ssh_channel_new(session);
+    if (!m_channel) {
+        cleanup();
+        emit errorOccurred(QStringLiteral("failed to create channel"));
+        return;
+    }
 
-        if (ssh_channel_open_session(m_channel) != SSH_OK) {
+    if (ssh_channel_open_session(m_channel) != SSH_OK) {
+        const QString err = QString::fromUtf8(ssh_get_error(session));
+        cleanup();
+        emit errorOccurred(QStringLiteral("open session failed: %1").arg(err));
+        return;
+    }
+
+    // Re-read size after layout may have updated m_cols/m_rows during auth.
+    {
+        QMutexLocker lock(&m_mutex);
+        cols = m_cols;
+        rows = m_rows;
+        m_resizePending = false;
+    }
+
+    if (ssh_channel_request_pty_size(m_channel, "xterm-256color", cols, rows) != SSH_OK) {
+        if (ssh_channel_request_pty(m_channel) != SSH_OK) {
             const QString err = QString::fromUtf8(ssh_get_error(session));
             cleanup();
-            emit errorOccurred(QStringLiteral("open session failed: %1").arg(err));
-            goto after_attempt;
+            emit errorOccurred(QStringLiteral("pty request failed: %1").arg(err));
+            return;
         }
+        ssh_channel_change_pty_size(m_channel, cols, rows);
+    }
 
-        // Re-read size after layout may have updated m_cols/m_rows during auth.
+    ssh_channel_request_env(m_channel, "LANG", "C.UTF-8");
+    ssh_channel_request_env(m_channel, "LC_ALL", "C.UTF-8");
+
+    if (ssh_channel_request_shell(m_channel) != SSH_OK) {
+        const QString err = QString::fromUtf8(ssh_get_error(session));
+        cleanup();
+        emit errorOccurred(QStringLiteral("shell request failed: %1").arg(err));
+        return;
+    }
+
+    {
+        QMutexLocker lock(&m_mutex);
+        m_connected = true;
+    }
+
+    emit connected();
+    emit statusChanged(QStringLiteral("connected %1@%2:%3").arg(user, host).arg(port));
+
+    char buffer[4096];
+    while (true) {
+        bool stop = false;
+        QByteArray toWrite;
+        bool doResize = false;
+        int newCols = cols;
+        int newRows = rows;
+
         {
             QMutexLocker lock(&m_mutex);
-            cols = m_cols;
-            rows = m_rows;
-            m_resizePending = false;
+            stop = m_stopRequested;
+            if (!m_pendingWrite.isEmpty()) {
+                toWrite.swap(m_pendingWrite);
+            }
+            if (m_resizePending) {
+                doResize = true;
+                newCols = m_cols;
+                newRows = m_rows;
+                m_resizePending = false;
+            }
         }
 
-        if (ssh_channel_request_pty_size(m_channel, "xterm-256color", cols, rows) != SSH_OK) {
-            if (ssh_channel_request_pty(m_channel) != SSH_OK) {
-                const QString err = QString::fromUtf8(ssh_get_error(session));
-                cleanup();
-                emit errorOccurred(QStringLiteral("pty request failed: %1").arg(err));
-                goto after_attempt;
+        if (stop || ssh_channel_is_eof(m_channel)) {
+            break;
+        }
+        if (!ssh_channel_is_open(m_channel)) {
+            // Closed by the server: deliver what it sent just before closing.
+            for (;;) {
+                const int rest =
+                    ssh_channel_read_nonblocking(m_channel, buffer, sizeof(buffer), 0);
+                if (rest <= 0) {
+                    break;
+                }
+                emit dataReceived(QByteArray(buffer, rest));
             }
+            break;
+        }
+
+        if (doResize) {
+            cols = newCols;
+            rows = newRows;
             ssh_channel_change_pty_size(m_channel, cols, rows);
         }
 
-        ssh_channel_request_env(m_channel, "LANG", "C.UTF-8");
-        ssh_channel_request_env(m_channel, "LC_ALL", "C.UTF-8");
-
-        if (ssh_channel_request_shell(m_channel) != SSH_OK) {
-            const QString err = QString::fromUtf8(ssh_get_error(session));
-            cleanup();
-            emit errorOccurred(QStringLiteral("shell request failed: %1").arg(err));
-            goto after_attempt;
-        }
-
-        {
-            QMutexLocker lock(&m_mutex);
-            m_connected = true;
-        }
-
-        emit connected();
-        emit statusChanged(QStringLiteral("connected %1@%2:%3").arg(user, host).arg(port));
-
-        char buffer[4096];
-        while (true) {
-            bool stop = false;
-            QByteArray toWrite;
-            bool doResize = false;
-            int newCols = cols;
-            int newRows = rows;
-
-            {
-                QMutexLocker lock(&m_mutex);
-                stop = m_stopRequested;
-                if (!m_pendingWrite.isEmpty()) {
-                    toWrite.swap(m_pendingWrite);
-                }
-                if (m_resizePending) {
-                    doResize = true;
-                    newCols = m_cols;
-                    newRows = m_rows;
-                    m_resizePending = false;
-                }
-            }
-
-            if (stop || ssh_channel_is_eof(m_channel) || !ssh_channel_is_open(m_channel)) {
-                break;
-            }
-
-            if (doResize) {
-                cols = newCols;
-                rows = newRows;
-                ssh_channel_change_pty_size(m_channel, cols, rows);
-            }
-
-            if (!toWrite.isEmpty()) {
-                int offset = 0;
-                while (offset < toWrite.size()) {
-                    const int n = ssh_channel_write(m_channel,
-                                                    toWrite.constData() + offset,
-                                                    static_cast<uint32_t>(toWrite.size() - offset));
-                    if (n < 0) {
+        if (!toWrite.isEmpty()) {
+            int offset = 0;
+            while (offset < toWrite.size()) {
+                const int n = ssh_channel_write(m_channel,
+                                                toWrite.constData() + offset,
+                                                static_cast<uint32_t>(toWrite.size() - offset));
+                if (n < 0) {
+                    if (!stopRequested()) {
                         emit errorOccurred(QStringLiteral("write failed: %1")
                                                .arg(QString::fromUtf8(ssh_get_error(session))));
-                        stop = true;
-                        break;
                     }
-                    offset += n;
-                }
-                if (stop) {
+                    stop = true;
                     break;
                 }
+                offset += n;
             }
+            if (stop) {
+                break;
+            }
+        }
 
-            const int nbytes = ssh_channel_read_nonblocking(m_channel, buffer, sizeof(buffer), 0);
-            if (nbytes > 0) {
-                emit dataReceived(QByteArray(buffer, nbytes));
-            } else if (nbytes < 0) {
+        const int nbytes = ssh_channel_read_nonblocking(m_channel, buffer, sizeof(buffer), 0);
+        if (nbytes > 0) {
+            emit dataReceived(QByteArray(buffer, nbytes));
+        } else if (nbytes == SSH_EOF) {
+            break; // the remote shell ended normally
+        } else if (nbytes < 0) {
+            if (!stopRequested()) {
                 emit errorOccurred(QStringLiteral("read failed: %1")
                                        .arg(QString::fromUtf8(ssh_get_error(session))));
-                break;
-            } else {
-                ssh_channel_poll_timeout(m_channel, 50, 0);
             }
-        }
-
-        {
-            QMutexLocker lock(&m_mutex);
-            m_connected = false;
-        }
-
-        cleanup();
-        emit disconnected();
-        emit statusChanged(QStringLiteral("disconnected"));
-
-    after_attempt:
-        bool restart = false;
-        {
-            QMutexLocker lock(&m_mutex);
-            restart = m_restartRequested;
-            if (restart) {
-                m_restartRequested = false;
-                m_stopRequested = false;
-            }
-        }
-        if (!restart) {
             break;
+        } else {
+            ssh_channel_poll_timeout(m_channel, 50, 0);
+        }
+    }
+
+    {
+        QMutexLocker lock(&m_mutex);
+        m_connected = false;
+    }
+
+    cleanup();
+    emit disconnected();
+    emit statusChanged(QStringLiteral("disconnected"));
+}
+
+void SshSession::run()
+{
+    for (;;) {
+        runAttempt();
+
+        {
+            QMutexLocker lock(&m_mutex);
+            if (!m_restartRequested) {
+                // Same lock as connectTo(): from here on it starts a new thread run.
+                m_active = false;
+                return;
+            }
+            m_restartRequested = false;
+            m_stopRequested = false;
         }
         emit statusChanged(QStringLiteral("reconnecting..."));
     }

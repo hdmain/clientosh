@@ -1,41 +1,46 @@
 #include "VaultManager.h"
 
+#include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonValue>
+#include <QMutexLocker>
 #include <QRandomGenerator>
+#include <QRecursiveMutex>
+#include <QSaveFile>
 #include <QStandardPaths>
 
 #include <cstring>
-#if defined(Q_OS_WIN)
-#include <windows.h>
-#else
-#include <cstdio>
-#endif
 
 namespace {
 
-/** Atomically swap `tmpPath` over `finalPath` (write+flush then rename). */
-bool atomicReplace(const QString& tmpPath, const QString& finalPath)
+/** Write `blob` to `path` so that a crash or full disk leaves the old file intact. */
+bool writeAtomically(const QString& path, const QByteArray& blob)
 {
-#if defined(Q_OS_WIN)
-    // MoveFileEx with REPLACE_EXISTING + WRITE_THROUGH performs the swap in one
-    // primitive with flush before the directory entry is updated.
-    return MoveFileExW(reinterpret_cast<const wchar_t*>(tmpPath.utf16()),
-                       reinterpret_cast<const wchar_t*>(finalPath.utf16()),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-#else
-    const QByteArray src = tmpPath.toUtf8();
-    const QByteArray dst = finalPath.toUtf8();
-    if (::rename(src.constData(), dst.constData()) == 0) {
-        return true;
+    QSaveFile out(path);
+    if (!out.open(QIODevice::WriteOnly)) {
+        return false;
     }
-    // Some filesystems (e.g. certain network mounts) may lack atomic rename
-    // support; fall back to remove+rename so the vault still persists.
-    ::remove(dst.constData());
-    return ::rename(src.constData(), dst.constData()) == 0;
+#ifndef Q_OS_WIN
+    out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
 #endif
+    if (out.write(blob) != blob.size()) {
+        out.cancelWriting();
+        return false;
+    }
+    return out.commit();
+}
+
+/**
+ * Serializes read-modify-write cycles on dbvault. Many short-lived managers exist,
+ * some of them on SSH worker threads.
+ */
+QRecursiveMutex& vaultMutex()
+{
+    static QRecursiveMutex mutex;
+    return mutex;
 }
 
 } // namespace
@@ -108,16 +113,7 @@ bool VaultManager::saveConnectsJson(const QByteArray& plain)
         return false;
     }
 
-    const QString tmp = connectsPath() + QStringLiteral(".tmp");
-    QFile out(tmp);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return false;
-    }
-    out.write(blob);
-    out.flush();
-    out.close();
-
-    return atomicReplace(tmp, connectsPath());
+    return writeAtomically(connectsPath(), blob);
 }
 
 bool VaultManager::ensureDbKey()
@@ -130,21 +126,39 @@ bool VaultManager::ensureDbKey()
     QByteArray stored;
     if (KeyringAdapter::retrieve(QStringLiteral("dbvault.master"), stored)
         && stored.size() == CryptoEngine::kKeyBytes) {
-        m_masterKey = stored;
+        m_masterKey = QByteArray(stored.constData(), stored.size()); // deep copy; wiped below
         std::memset(stored.data(), 0, size_t(stored.size()));
         return true;
+    }
+
+    // An existing dbvault can only be read with its original key. Replacing that key
+    // because the keyring is locked or missing right now would destroy every secret.
+    QString backup;
+    if (QFile::exists(dbvaultPath())) {
+        if (!m_usingNative) {
+            return false;
+        }
+        // The keyring works but the key is really gone: keep the old file aside.
+        backup = dbvaultPath() + QStringLiteral(".unreadable-")
+            + QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMddHHmmss"));
+        if (!QFile::rename(dbvaultPath(), backup)) {
+            return false;
+        }
     }
 
     // First launch (or keyring reset): create a fresh master key and persist it.
     QByteArray fresh(CryptoEngine::kKeyBytes, Qt::Uninitialized);
     for (int i = 0; i < fresh.size(); ++i) {
-        fresh[i] = char(QRandomGenerator::global()->bounded(256));
+        fresh[i] = char(QRandomGenerator::system()->bounded(256));
     }
     if (!KeyringAdapter::store(QStringLiteral("dbvault.master"), fresh)) {
         std::memset(fresh.data(), 0, size_t(fresh.size()));
+        if (!backup.isEmpty()) {
+            QFile::rename(backup, dbvaultPath());
+        }
         return false;
     }
-    m_masterKey = fresh;
+    m_masterKey = QByteArray(fresh.constData(), fresh.size());
     std::memset(fresh.data(), 0, size_t(fresh.size()));
     return true;
 }
@@ -153,6 +167,7 @@ bool VaultManager::readDbvault()
 {
     const QString path = dbvaultPath();
     if (!QFile::exists(path)) {
+        m_dbvault = {};
         return true; // nothing yet — treat as empty vault
     }
     QFile f(path);
@@ -195,45 +210,31 @@ bool VaultManager::persistDbvault()
     std::memset(plain.data(), 0, size_t(plain.size()));
 
     QDir().mkpath(vaultDir());
-    const QString tmp = dbvaultPath() + QStringLiteral(".tmp");
-    QFile out(tmp);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return false;
-    }
-    out.write(blob);
-    out.flush();
-    out.close();
-
-    const bool ok = atomicReplace(tmp, dbvaultPath());
-    if (ok) {
-        m_dbDirty = false;
-    }
-    return ok;
+    return writeAtomically(dbvaultPath(), blob);
 }
 
 bool VaultManager::storeSecret(const QString& profileId, const QString& field,
                                const QByteArray& secret)
 {
-    if (!ensureDbKey()) {
-        return false;
-    }
-    if (!m_dbLoaded && !readDbvault()) {
+    QMutexLocker lock(&vaultMutex());
+    if (!ensureDbKey() || !readDbvault()) {
         return false;
     }
     QJsonObject profile = m_dbvault.value(profileId).toObject();
-    profile.insert(field, QJsonValue(QString::fromLatin1(secret.toBase64())));
+    const QJsonValue encoded(QString::fromLatin1(secret.toBase64()));
+    if (profile.value(field) == encoded) {
+        return true;
+    }
+    profile.insert(field, encoded);
     m_dbvault.insert(profileId, profile);
-    m_dbLoaded = true;
     return persistDbvault();
 }
 
 bool VaultManager::retrieveSecret(const QString& profileId, const QString& field,
                                   QByteArray& secretOut)
 {
-    if (!ensureDbKey()) {
-        return false;
-    }
-    if (!m_dbLoaded && !readDbvault()) {
+    QMutexLocker lock(&vaultMutex());
+    if (!ensureDbKey() || !readDbvault()) {
         return false;
     }
     const QJsonObject profile = m_dbvault.value(profileId).toObject();
@@ -247,16 +248,14 @@ bool VaultManager::retrieveSecret(const QString& profileId, const QString& field
 
 bool VaultManager::removeSecret(const QString& profileId, const QString& field)
 {
-    if (!ensureDbKey()) {
+    QMutexLocker lock(&vaultMutex());
+    if (!ensureDbKey() || !readDbvault()) {
         return false;
-    }
-    if (!m_dbLoaded && !readDbvault()) {
-        return false;
-    }
-    if (!m_dbvault.contains(profileId)) {
-        return true;
     }
     QJsonObject profile = m_dbvault.value(profileId).toObject();
+    if (!profile.contains(field)) {
+        return true;
+    }
     profile.remove(field);
     if (profile.isEmpty()) {
         m_dbvault.remove(profileId);
@@ -264,6 +263,33 @@ bool VaultManager::removeSecret(const QString& profileId, const QString& field)
         m_dbvault.insert(profileId, profile);
     }
     return persistDbvault();
+}
+
+bool VaultManager::removeProfileSecrets(const QString& profileId)
+{
+    QMutexLocker lock(&vaultMutex());
+    if (profileId.isEmpty() || !ensureDbKey() || !readDbvault()) {
+        return false;
+    }
+    if (!m_dbvault.contains(profileId)) {
+        return true;
+    }
+    m_dbvault.remove(profileId);
+    return persistDbvault();
+}
+
+bool VaultManager::backupUnreadableConnects()
+{
+    QFile source(connectsPath());
+    if (!source.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray digest =
+        QCryptographicHash::hash(source.readAll(), QCryptographicHash::Sha256).toHex().left(12);
+    source.close();
+    const QString backup =
+        connectsPath() + QStringLiteral(".unreadable-") + QString::fromLatin1(digest);
+    return QFile::exists(backup) || QFile::copy(connectsPath(), backup);
 }
 
 // ---- Stored keys (reusable keyring entries) -----------------------------
@@ -279,10 +305,8 @@ bool VaultManager::storeStoredKey(const StoredKey& key)
     if (key.id.trimmed().isEmpty() || key.pem.trimmed().isEmpty()) {
         return false;
     }
-    if (!ensureDbKey()) {
-        return false;
-    }
-    if (!m_dbLoaded && !readDbvault()) {
+    QMutexLocker lock(&vaultMutex());
+    if (!ensureDbKey() || !readDbvault()) {
         return false;
     }
     QJsonObject keysNode = m_dbvault.value(QLatin1String(kStoredKeysNode)).toObject();
@@ -294,7 +318,6 @@ bool VaultManager::storeStoredKey(const StoredKey& key)
     entry.insert(QStringLiteral("hasPassphrase"), key.hasPassphrase);
     keysNode.insert(key.id, entry);
     m_dbvault.insert(QLatin1String(kStoredKeysNode), keysNode);
-    m_dbLoaded = true;
     return persistDbvault();
 }
 
@@ -303,10 +326,8 @@ bool VaultManager::retrieveStoredKey(const QString& id, StoredKey& keyOut)
     if (id.isEmpty()) {
         return false;
     }
-    if (!ensureDbKey()) {
-        return false;
-    }
-    if (!m_dbLoaded && !readDbvault()) {
+    QMutexLocker lock(&vaultMutex());
+    if (!ensureDbKey() || !readDbvault()) {
         return false;
     }
     const QJsonObject keysNode = m_dbvault.value(QLatin1String(kStoredKeysNode)).toObject();
@@ -330,10 +351,8 @@ bool VaultManager::retrieveStoredKey(const QString& id, StoredKey& keyOut)
 QVector<StoredKey> VaultManager::listStoredKeys()
 {
     QVector<StoredKey> out;
-    if (!ensureDbKey()) {
-        return out;
-    }
-    if (!m_dbLoaded && !readDbvault()) {
+    QMutexLocker lock(&vaultMutex());
+    if (!ensureDbKey() || !readDbvault()) {
         return out;
     }
     const QJsonObject keysNode = m_dbvault.value(QLatin1String(kStoredKeysNode)).toObject();
@@ -357,10 +376,8 @@ bool VaultManager::removeStoredKey(const QString& id)
     if (id.isEmpty()) {
         return false;
     }
-    if (!ensureDbKey()) {
-        return false;
-    }
-    if (!m_dbLoaded && !readDbvault()) {
+    QMutexLocker lock(&vaultMutex());
+    if (!ensureDbKey() || !readDbvault()) {
         return false;
     }
     if (!m_dbvault.contains(QLatin1String(kStoredKeysNode))) {
@@ -410,25 +427,20 @@ bool VaultManager::removeStoredKeyPassphrase(const QString& id)
 
 bool VaultManager::storeNotesMarkdown(const QString& markdown)
 {
-    if (!ensureDbKey()) {
-        return false;
-    }
-    if (!m_dbLoaded && !readDbvault()) {
+    QMutexLocker lock(&vaultMutex());
+    if (!ensureDbKey() || !readDbvault()) {
         return false;
     }
     QJsonObject notes;
     notes.insert(QStringLiteral("markdown"), markdown);
     m_dbvault.insert(QLatin1String(kNotesNode), notes);
-    m_dbLoaded = true;
     return persistDbvault();
 }
 
 QString VaultManager::retrieveNotesMarkdown()
 {
-    if (!ensureDbKey()) {
-        return {};
-    }
-    if (!m_dbLoaded && !readDbvault()) {
+    QMutexLocker lock(&vaultMutex());
+    if (!ensureDbKey() || !readDbvault()) {
         return {};
     }
     const QJsonValue v = m_dbvault.value(QLatin1String(kNotesNode));

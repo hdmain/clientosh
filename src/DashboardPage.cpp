@@ -122,6 +122,17 @@ public:
         setDragEnabled(false);
         setDropIndicatorShown(false);
         viewport()->setMouseTracking(true);
+        // A rebuild during a drag (e.g. a session status change) frees every item.
+        connect(model(), &QAbstractItemModel::modelAboutToBeReset, this,
+                [this]() { clearDropTarget(); });
+        connect(model(), &QAbstractItemModel::rowsAboutToBeRemoved, this,
+                [this]() { clearDropTarget(); });
+    }
+
+    ~HostTreeWidget() override
+    {
+        // The model resets itself while the base class is already being destroyed.
+        model()->disconnect(this);
     }
 
     void setProfileDropHandler(ProfileDropHandler handler)
@@ -2255,6 +2266,16 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
         }
     });
     connect(m_connectionModeCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        // Follow the protocol's usual port, but keep a custom one. Loading a profile sets
+        // its own port right after the mode.
+        const auto mode = static_cast<ConnectionMode>(m_connectionModeCombo->currentData().toInt());
+        if (mode == ConnectionMode::Telnet) {
+            if (m_portSpin->value() == AppSettings::defaultPort()) {
+                m_portSpin->setValue(23);
+            }
+        } else if (mode != ConnectionMode::Serial && m_portSpin->value() == 23) {
+            m_portSpin->setValue(AppSettings::defaultPort());
+        }
         updateConnectionModeUi();
     });
     reloadKeyringCombo();
@@ -2324,6 +2345,7 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
             if (!ok) {
                 return false;
             }
+            const QVector<SessionProfile> previous = m_profiles;
             // Persist sessions + keyring + notes
             if (!saveProfiles(p.profiles)) {
                 return false;
@@ -2338,6 +2360,11 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
                 return false;
             }
             m_profiles = p.profiles;
+            for (const SessionProfile& old : previous) {
+                if (profileIndexById(old.id) < 0) {
+                    forgetDeletedProfile(old.id);
+                }
+            }
             rebuildSavedList();
             rebuildKeychainList();
             if (m_currentNav == NavPage::Notes) {
@@ -2446,9 +2473,15 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
     m_addonStore->refreshCatalog();
 
     connect(clearLogs, &QPushButton::clicked, this, [this]() { m_logsView->clear(); });
-    connect(m_passEdit, &QLineEdit::returnPressed, this, &DashboardPage::connectFromForm);
-    connect(m_hostEdit, &QLineEdit::returnPressed, this, &DashboardPage::connectFromForm);
-    connect(m_userEdit, &QLineEdit::returnPressed, this, &DashboardPage::connectFromForm);
+    for (QLineEdit* edit : {m_passEdit, m_hostEdit, m_userEdit}) {
+        connect(edit, &QLineEdit::returnPressed, this, [this]() {
+            if (m_editingId.isEmpty()) {
+                connectFromForm();
+            } else {
+                saveCurrentFormAsProfile();
+            }
+        });
+    }
     connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString&) { applySavedFilter(); });
 
     auto activateHostItem = [this](QTreeWidgetItem* item) {
@@ -2463,8 +2496,9 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
             item->setExpanded(!item->isExpanded());
         }
     };
-    connect(m_savedTree, &QTreeWidget::itemDoubleClicked, this,
-            [activateHostItem](QTreeWidgetItem* item, int) { activateHostItem(item); });
+    // itemActivated covers Enter and double click. Listening to itemDoubleClicked as well,
+    // or letting the tree expand folders itself, would run the action twice.
+    m_savedTree->setExpandsOnDoubleClick(false);
     connect(m_savedTree, &QTreeWidget::itemActivated, this,
             [activateHostItem](QTreeWidgetItem* item, int) { activateHostItem(item); });
 
@@ -2978,7 +3012,7 @@ void DashboardPage::persistProxyLive()
     const QString pass = m_settingsProxyPass->text();
     if (!pass.isEmpty()) {
         NetworkProxy::storePassword(pass);
-    } else if (!m_settingsProxyAuth->isChecked()) {
+    } else {
         NetworkProxy::clearPassword();
     }
 
@@ -3220,8 +3254,9 @@ void DashboardPage::showEditSessionForm(const QString& profileId)
         m_hint->setText(QStringLiteral("session not found"));
         return;
     }
-    loadProfileIntoForm(m_profiles[row]);
+    // Set first: filling the form must not be taken for the user's choice of auth method.
     m_editingId = m_profiles[row].id;
+    loadProfileIntoForm(m_profiles[row]);
     m_formTitle->setText(QStringLiteral("Edit Session"));
     if (m_formSub) {
         m_formSub->setText(QStringLiteral("Update connection details"));
@@ -3377,10 +3412,6 @@ void DashboardPage::updateConnectionModeUi()
     const auto mode = static_cast<ConnectionMode>(m_connectionModeCombo->currentData().toInt());
     const bool telnet = (mode == ConnectionMode::Telnet);
     const bool serial = (mode == ConnectionMode::Serial);
-
-    if (telnet && m_portSpin->value() == AppSettings::defaultPort()) {
-        m_portSpin->setValue(23);
-    }
 
     if (m_networkFieldsPanel) m_networkFieldsPanel->setVisible(!serial);
     if (m_serialFieldsPanel) m_serialFieldsPanel->setVisible(serial);
@@ -3666,6 +3697,7 @@ void DashboardPage::importKeyIntoKeyring()
         m_keysStatus->setText(QStringLiteral("key '%1' saved to the encrypted vault").arg(key.name));
     }
     appendLog(QStringLiteral("imported SSH key '%1'").arg(key.name));
+    scheduleSyncPush();
 }
 
 void DashboardPage::generateKeyIntoKeyring()
@@ -3731,13 +3763,12 @@ void DashboardPage::generateKeyIntoKeyring()
     connect(typeCombo, &QComboBox::currentIndexChanged, &dlg, syncBitsEnabled);
     syncBitsEnabled();
 
-    connect(passEdit, &QLineEdit::textChanged, &dlg, [passEdit, rememberPass](const QString& text) {
+    connect(passEdit, &QLineEdit::textChanged, &dlg, [rememberPass](const QString& text) {
         const bool hasPass = !text.isEmpty();
-        rememberPass->setEnabled(hasPass);
-        if (!hasPass) {
-            rememberPass->setChecked(false);
-        } else if (!rememberPass->isChecked()) {
-            rememberPass->setChecked(true);
+        if (hasPass != rememberPass->isEnabled()) {
+            // Suggested once; further typing must not override the user's choice.
+            rememberPass->setEnabled(hasPass);
+            rememberPass->setChecked(hasPass);
         }
     });
 
@@ -3871,6 +3902,7 @@ void DashboardPage::generateKeyIntoKeyring()
         m_keysStatus->setText(QStringLiteral("key '%1' generated and saved").arg(key.name));
     }
     appendLog(QStringLiteral("generated SSH key '%1' (%2)").arg(key.name, key.type));
+    scheduleSyncPush();
 
     if (!publicKeyLine.isEmpty()) {
         QMessageBox box(this);
@@ -3918,6 +3950,7 @@ void DashboardPage::renameSelectedStoredKey()
     reloadKeyringCombo();
     rebuildKeychainList();
     m_keysStatus->setText(QStringLiteral("key renamed to '%1'").arg(name));
+    scheduleSyncPush();
 }
 
 void DashboardPage::editSelectedStoredKeyPassphrase()
@@ -3955,6 +3988,7 @@ void DashboardPage::editSelectedStoredKeyPassphrase()
         if (removed) {
             m_keysStatus->setText(QStringLiteral("saved passphrase removed"));
             rebuildKeychainList();
+            scheduleSyncPush();
         } else {
             m_keysStatus->setText(QStringLiteral("failed to remove the saved passphrase"));
         }
@@ -3987,7 +4021,10 @@ void DashboardPage::editSelectedStoredKeyPassphrase()
     wipeBytes(passphraseUtf8);
     m_keysStatus->setText(saved ? QStringLiteral("passphrase saved with this key")
                                : QStringLiteral("failed to save the passphrase"));
-    if (saved) rebuildKeychainList();
+    if (saved) {
+        rebuildKeychainList();
+        scheduleSyncPush();
+    }
 }
 
 void DashboardPage::removeSelectedKeyringKey()
@@ -4024,6 +4061,7 @@ void DashboardPage::removeSelectedKeyringKey()
     rebuildKeychainList();
     m_keysStatus->setText(QStringLiteral("key removed from the vault"));
     appendLog(QStringLiteral("removed SSH key '%1'").arg(label));
+    scheduleSyncPush();
 }
 
 void DashboardPage::showSettings()
@@ -4074,11 +4112,21 @@ void DashboardPage::sftpSavedProfile(const QString& profileId)
 
 void DashboardPage::deleteSavedProfile(const QString& profileId)
 {
-    const int row = profileIndexById(profileId);
+    int row = profileIndexById(profileId);
     if (row < 0) {
         return;
     }
     const QString title = m_profiles[row].displayTitle();
+    if (QMessageBox::question(this, QStringLiteral("Delete Host"),
+                              QStringLiteral("Delete '%1' and its saved credentials?").arg(title))
+        != QMessageBox::Yes) {
+        return;
+    }
+    // The dialog runs an event loop, and a sync may have replaced the list meanwhile.
+    row = profileIndexById(profileId);
+    if (row < 0) {
+        return;
+    }
     const SessionProfile removed = m_profiles[row];
     m_profiles.removeAt(row);
     if (!saveProfiles(m_profiles)) {
@@ -4086,14 +4134,37 @@ void DashboardPage::deleteSavedProfile(const QString& profileId)
         m_hint->setText(QStringLiteral("failed to persist profile deletion"));
         return;
     }
-    if (m_syncSaveDebounce && m_sync && m_sync->state() == SyncController::State::Active
-        && !m_sync->isPaused()) {
-        m_syncSaveDebounce->start();
-    }
+    forgetDeletedProfile(profileId);
+    scheduleSyncPush();
     rebuildSavedList();
     rebuildKeychainList();
     m_hint->setText(QStringLiteral("deleted %1").arg(title));
     appendLog(QStringLiteral("deleted profile %1").arg(title));
+}
+
+void DashboardPage::forgetDeletedProfile(const QString& profileId)
+{
+    VaultManager().removeProfileSecrets(profileId);
+    bool tagged = false;
+    for (auto it = m_tagAssignments.begin(); it != m_tagAssignments.end(); ++it) {
+        tagged = it.value().removeAll(profileId) > 0 || tagged;
+    }
+    if (tagged) {
+        AppSettings::setTagAssignments(m_tagAssignments);
+    }
+}
+
+void DashboardPage::scheduleSyncPush()
+{
+    if (!m_sync) {
+        return;
+    }
+    // Remembered even while offline or paused, so the change is uploaded later.
+    m_sync->markLocalChanged();
+    if (m_syncSaveDebounce && m_sync->state() == SyncController::State::Active
+        && !m_sync->isPaused()) {
+        m_syncSaveDebounce->start();
+    }
 }
 
 void DashboardPage::setProfileSystem(const QString& profileId, const QString& system)
@@ -4106,7 +4177,9 @@ void DashboardPage::setProfileSystem(const QString& profileId, const QString& sy
         return;
     }
     m_profiles[row].system = system;
-    saveProfiles(m_profiles);
+    if (saveProfiles(m_profiles)) {
+        scheduleSyncPush();
+    }
     rebuildSavedList();
 }
 
@@ -4153,10 +4226,7 @@ void DashboardPage::saveSessionProfile(const SessionProfile& profile)
         m_hint->setText(QStringLiteral("failed to save profile secrets"));
         return;
     }
-    if (m_syncSaveDebounce && m_sync && m_sync->state() == SyncController::State::Active
-        && !m_sync->isPaused()) {
-        m_syncSaveDebounce->start();
-    }
+    scheduleSyncPush();
     rebuildSavedList();
     rebuildKeychainList();
     m_hint->setText(QStringLiteral("saved %1").arg(saved.displayTitle()));
@@ -4581,7 +4651,7 @@ void DashboardPage::deleteTag(const QString& tagName)
 
 void DashboardPage::moveProfileToTag(const QString& profileId, const QString& tagName)
 {
-    if (profileId.isEmpty()) {
+    if (profileId.isEmpty() || (!tagName.isEmpty() && !m_tags.contains(tagName))) {
         return;
     }
     // Remove the profile from every tag.
@@ -4589,9 +4659,6 @@ void DashboardPage::moveProfileToTag(const QString& profileId, const QString& ta
         it.value().removeAll(profileId);
     }
     if (!tagName.isEmpty()) {
-        if (!m_tags.contains(tagName)) {
-            return;
-        }
         QStringList& list = m_tagAssignments[tagName];
         if (!list.contains(profileId)) {
             list.append(profileId);
@@ -4662,10 +4729,7 @@ bool DashboardPage::moveProfileToTagAt(const QString& profileId, const QString& 
     }
 
     AppSettings::setTagAssignments(m_tagAssignments);
-    if (m_syncSaveDebounce && m_sync && m_sync->state() == SyncController::State::Active
-        && !m_sync->isPaused()) {
-        m_syncSaveDebounce->start();
-    }
+    scheduleSyncPush();
     rebuildSavedList();
     return true;
 }
@@ -4828,8 +4892,15 @@ void DashboardPage::showTagContextMenu(const QPoint& globalPos, const QString& t
     connect(addHost, &QAction::triggered, this, [this, tagName]() {
         // Let the user pick an existing host to add to this tag.
         QStringList hostNames;
+        QStringList hostIds; // the list may change while the dialog is open
         for (const SessionProfile& p : m_profiles) {
-            hostNames << QStringLiteral("%1 (%2)").arg(p.displayTitle(), p.host);
+            const QString base = QStringLiteral("%1 (%2)").arg(p.displayTitle(), p.host);
+            QString label = base;
+            for (int n = 2; hostNames.contains(label); ++n) {
+                label = QStringLiteral("%1 #%2").arg(base).arg(n);
+            }
+            hostNames << label;
+            hostIds << p.id;
         }
         if (hostNames.isEmpty()) {
             m_hint->setText(QStringLiteral("no hosts to add"));
@@ -4843,16 +4914,10 @@ void DashboardPage::showTagContextMenu(const QPoint& globalPos, const QString& t
             return;
         }
         const int idx = hostNames.indexOf(choice);
-        if (idx < 0 || idx >= m_profiles.size()) {
+        if (idx < 0 || profileIndexById(hostIds.at(idx)) < 0) {
             return;
         }
-        const QString id = m_profiles[idx].id;
-        QStringList& list = m_tagAssignments[tagName];
-        if (!list.contains(id)) {
-            list.append(id);
-        }
-        AppSettings::setTagAssignments(m_tagAssignments);
-        rebuildSavedList();
+        moveProfileToTag(hostIds.at(idx), tagName); // a host has one tag at a time
     });
     menu.addSeparator();
     auto* rename = menu.addAction(QStringLiteral("Rename Tag"));
@@ -5047,7 +5112,11 @@ void DashboardPage::saveCurrentFormAsProfile()
     }
 
     const int method = m_authMethodCombo ? m_authMethodCombo->currentData().toInt() : 0;
-    if (!serial && method == 0 && m_passEdit->text().isEmpty()) {
+    const bool telnet = (mode == ConnectionMode::Telnet);
+    const int editingRow = m_editingId.isEmpty() ? -1 : profileIndexById(m_editingId);
+    const bool hasStoredPassword = editingRow >= 0 && !m_profiles[editingRow].password.isEmpty();
+    if (!serial && !telnet && method == 0 && m_savePass->isChecked()
+        && m_passEdit->text().isEmpty() && !hasStoredPassword) {
         m_hint->setText(QStringLiteral("enter a password"));
         return;
     }
@@ -5060,8 +5129,11 @@ void DashboardPage::saveCurrentFormAsProfile()
         return;
     }
 
+    const QVector<SessionProfile> previousProfiles = m_profiles;
     SessionProfile p;
-    if (!m_editingId.isEmpty()) {
+    if (editingRow >= 0) {
+        p = m_profiles[editingRow]; // keeps what the form does not show
+    } else if (!m_editingId.isEmpty()) {
         p.id = m_editingId;
     } else {
         p = makeProfile(host, m_portSpin->value(), user, QString(), m_nameEdit->text());
@@ -5098,23 +5170,29 @@ void DashboardPage::saveCurrentFormAsProfile()
         if (!updated) {
             m_profiles.push_back(p);
         }
-        m_hint->setText(QStringLiteral("session updated"));
-        appendLog(QStringLiteral("updated profile %1").arg(p.displayTitle()));
     } else {
         m_profiles.push_back(p);
-        m_hint->setText(QStringLiteral("profile saved"));
-        appendLog(QStringLiteral("saved profile %1").arg(p.displayTitle()));
+    }
+    if (p.authMethod == AuthMethod::StoredKey && !p.privateKeyId.isEmpty()) {
+        // The passphrase belongs to the key, so every profile using it must agree.
+        for (SessionProfile& other : m_profiles) {
+            if (other.authMethod == AuthMethod::StoredKey && other.privateKeyId == p.privateKeyId) {
+                other.keyPassphrase = p.keyPassphrase;
+                other.saveKeyPassphrase = p.saveKeyPassphrase;
+            }
+        }
     }
 
     if (!saveProfiles(m_profiles)) {
+        m_profiles = previousProfiles;
         m_hint->setText(QStringLiteral("failed to save profile or its secrets"));
         appendLog(QStringLiteral("failed to persist profile %1").arg(p.displayTitle()));
         return;
     }
-    if (m_syncSaveDebounce && m_sync && m_sync->state() == SyncController::State::Active
-        && !m_sync->isPaused()) {
-        m_syncSaveDebounce->start();
-    }
+    appendLog((m_editingId.isEmpty() ? QStringLiteral("saved profile %1")
+                                     : QStringLiteral("updated profile %1"))
+                  .arg(p.displayTitle()));
+    scheduleSyncPush();
     m_editingId.clear();
     showHome();
 }
@@ -5154,6 +5232,10 @@ void DashboardPage::connectFromForm()
 
     SessionProfile p = makeProfile(host, m_portSpin->value(), user, QString(), m_nameEdit->text());
     fillProfileFromForm(&p);
+    if (!serial && method == 0) {
+        // "Save password" only decides what is stored, not what is used to connect.
+        p.password = m_passEdit->text();
+    }
 
     if (!serial && method == 0 && p.password.isEmpty() && !m_editingId.isEmpty()) {
         for (const SessionProfile& existing : m_profiles) {
@@ -5545,6 +5627,12 @@ void DashboardPage::bindAddonHostContext(AddonHostContext* context)
     });
 }
 
+void DashboardPage::shutdownAddons()
+{
+    delete m_addonHost;
+    m_addonHost = nullptr;
+}
+
 void DashboardPage::setAiAgentSettingsPage(QWidget* page)
 {
     if (!m_settingsNav || !m_settingsStack) {
@@ -5553,17 +5641,18 @@ void DashboardPage::setAiAgentSettingsPage(QWidget* page)
 
     // Remove previous AI page if any.
     if (m_aiSettingsNavIndex >= 0 && m_aiSettingsNavIndex < m_settingsNav->count()) {
-        QListWidgetItem* item = m_settingsNav->takeItem(m_aiSettingsNavIndex);
-        delete item;
+        // Page first, so stack and nav indexes match when the nav selection moves.
         if (m_aiSettingsPage) {
-            const int stackIdx = m_settingsStack->indexOf(m_aiSettingsPage);
-            if (stackIdx >= 0) {
-                m_settingsStack->removeWidget(m_aiSettingsPage);
-            }
-            // Owned by the plugin bridge — do not delete here.
+            m_settingsStack->removeWidget(m_aiSettingsPage);
+            // Deleted now, not later: the plugin behind it is being shut down.
+            delete m_aiSettingsPage;
             m_aiSettingsPage = nullptr;
         }
+        delete m_settingsNav->takeItem(m_aiSettingsNavIndex);
         m_aiSettingsNavIndex = -1;
+        if (m_settingsNav->currentRow() >= 0) {
+            m_settingsStack->setCurrentIndex(m_settingsNav->currentRow());
+        }
     }
 
     if (!page) {
@@ -5977,7 +6066,9 @@ void DashboardPage::flushNotesToVault(bool triggerSync)
     m_notesLoadedMarkdown = md;
     setNotesSavingState(false);
     if (triggerSync) {
-        syncPushNow();
+        scheduleSyncPush();
+    } else if (m_sync) {
+        m_sync->markLocalChanged();
     }
 }
 
@@ -6030,17 +6121,29 @@ void DashboardPage::applyNotesHeading(int level)
         return;
     }
     QTextCursor cursor = m_notesEdit->textCursor();
-    QTextBlockFormat block = cursor.blockFormat();
+    const int previousLevel = cursor.blockFormat().headingLevel();
+    QTextBlockFormat block;
     block.setHeadingLevel(level);
     cursor.mergeBlockFormat(block);
-    if (level > 0) {
+    if (level > 0 || previousLevel > 0) {
         QTextCharFormat chars;
-        chars.setFontWeight(QFont::Bold);
-        chars.setFontPointSize(qMax(11.0, 18.0 - (level - 1) * 2.0));
-        cursor.select(QTextCursor::BlockUnderCursor);
-        cursor.mergeCharFormat(chars);
+        if (level > 0) {
+            chars.setFontWeight(QFont::Bold);
+            chars.setFontPointSize(qMax(11.0, 18.0 - (level - 1) * 2.0));
+        } else {
+            const QFont base = m_notesEdit->document()->defaultFont();
+            chars.setFontWeight(QFont::Normal);
+            chars.setFontPointSize(base.pointSizeF() > 0 ? base.pointSizeF() : 10.0);
+        }
+        // Format through a second cursor: selecting with the user's own would leave the
+        // whole line selected, and the next key press would replace it.
+        QTextCursor line(cursor);
+        line.movePosition(QTextCursor::StartOfBlock);
+        line.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        line.mergeCharFormat(chars);
+        m_notesEdit->setTextCursor(cursor);
+        m_notesEdit->mergeCurrentCharFormat(chars);
     }
-    m_notesEdit->setTextCursor(cursor);
     m_notesEdit->setFocus();
 }
 

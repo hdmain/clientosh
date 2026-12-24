@@ -1,7 +1,9 @@
 #include "SftpCrossTransfer.h"
 #include "core/AppSettings.h"
+#include "core/HostKeyVerifier.h"
 #include "core/NetworkProxyManager.h"
 #include "core/PrivateKeyLoader.h"
+#include "core/SafeFileName.h"
 #include "core/SshPasswordAuth.h"
 
 #include <libssh/libssh.h>
@@ -111,8 +113,7 @@ bool SftpCrossTransfer::connectSftp(const SessionProfile& profile, void** sessio
     long timeoutSec = 20;
     ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeoutSec);
     ssh_options_set(session, SSH_OPTIONS_KEY_EXCHANGE, kKex);
-    int strict = 0;
-    ssh_options_set(session, SSH_OPTIONS_STRICTHOSTKEYCHECK, &strict);
+    HostKeyVerifier::prepare(session, profile.host, port);
     int logLevel = m_verbose ? SSH_LOG_PROTOCOL : SSH_LOG_NOLOG;
     ssh_options_set(session, SSH_OPTIONS_LOG_VERBOSITY, &logLevel);
 
@@ -134,6 +135,13 @@ bool SftpCrossTransfer::connectSftp(const SessionProfile& profile, void** sessio
         if (errOut) {
             *errOut = QStringLiteral("ssh_connect to %1:%2 failed: %3").arg(profile.host).arg(port).arg(e);
         }
+        ssh_free(session);
+        return false;
+    }
+
+    if (!HostKeyVerifier::instance()->verify(session, profile.host, port, errOut,
+                                             [this]() { return isCancelled(); })) {
+        ssh_disconnect(session);
         ssh_free(session);
         return false;
     }
@@ -327,8 +335,9 @@ bool SftpCrossTransfer::downloadFile(void* sftpVoid, const QString& remote, cons
         emit progress(QFileInfo(local).fileName(), done, total);
     }
     sftp_close(file);
+    const bool flushed = out.flush();
     out.close();
-    return true;
+    return flushed;
 }
 
 bool SftpCrossTransfer::downloadDir(void* sftpVoid, const QString& remoteDir, const QString& localDir)
@@ -344,7 +353,7 @@ bool SftpCrossTransfer::downloadDir(void* sftpVoid, const QString& remoteDir, co
     while (sftp_attributes attr = sftp_readdir(sftp, dir)) {
         const QString name = QString::fromUtf8(attr->name ? attr->name : "");
         const bool isDir = (attr->type == SSH_FILEXFER_TYPE_DIRECTORY);
-        const quint64 sz = attr->size;
+        const quint8 type = attr->type;
         sftp_attributes_free(attr);
         if (name == QStringLiteral(".") || name == QStringLiteral("..")) {
             continue;
@@ -355,6 +364,30 @@ bool SftpCrossTransfer::downloadDir(void* sftpVoid, const QString& remoteDir, co
         }
         const QString remoteChild = r + QLatin1Char('/') + name;
         const QString localChild = localDir + QLatin1Char('/') + name;
+        // The name comes from the server; it must not escape the staging folder.
+        if (!isSafeLocalFileName(name)) {
+            vlog(QStringLiteral("xfer: skipping unsafe name '%1'").arg(name));
+            ++m_skipped;
+            continue;
+        }
+        // Folder links can loop, broken links cannot be read, and opening a FIFO or
+        // device would hang or never end.
+        if (type == SSH_FILEXFER_TYPE_SPECIAL) {
+            ++m_skipped;
+            continue;
+        }
+        if (type == SSH_FILEXFER_TYPE_SYMLINK) {
+            sftp_attributes st = sftp_stat(sftp, remoteChild.toUtf8().constData());
+            const bool isFile = st && st->type == SSH_FILEXFER_TYPE_REGULAR;
+            if (st) {
+                sftp_attributes_free(st);
+            }
+            if (!isFile) {
+                vlog(QStringLiteral("xfer: skipping link '%1'").arg(remoteChild));
+                ++m_skipped;
+                continue;
+            }
+        }
         if (isDir) {
             if (!downloadDir(sftpVoid, remoteChild, localChild)) {
                 ok = false;
@@ -366,7 +399,6 @@ bool SftpCrossTransfer::downloadDir(void* sftpVoid, const QString& remoteDir, co
                 ok = false;
                 break;
             }
-            Q_UNUSED(sz)
         }
     }
     sftp_closedir(dir);
@@ -473,6 +505,7 @@ void SftpCrossTransfer::startTransfer(const SessionProfile& sourceProfile,
                                       const QString& stagingRoot)
 {
     m_cancelled.storeRelaxed(false);
+    m_skipped = 0;
     if (entries.isEmpty()) {
         emit finished(false, QStringLiteral("nothing to transfer"));
         return;
@@ -520,6 +553,11 @@ void SftpCrossTransfer::startTransfer(const SessionProfile& sourceProfile,
         if (isCancelled()) {
             allOk = false;
             failMsg = QStringLiteral("cancelled");
+            break;
+        }
+        if (!isSafeLocalFileName(e.name)) {
+            allOk = false;
+            failMsg = QStringLiteral("'%1' is not a valid file name on this system").arg(e.name);
             break;
         }
         emit fileStarted(e.name);
@@ -587,8 +625,11 @@ void SftpCrossTransfer::startTransfer(const SessionProfile& sourceProfile,
         emit finished(false, failMsg);
         return;
     }
-    const QString msg = entries.size() == 1
+    QString msg = entries.size() == 1
         ? QStringLiteral("transferred %1").arg(entries.first().name)
         : QStringLiteral("transferred %1 items").arg(entries.size());
+    if (m_skipped > 0) {
+        msg += QStringLiteral(" (%1 links or special files skipped)").arg(m_skipped);
+    }
     emit finished(true, msg);
 }

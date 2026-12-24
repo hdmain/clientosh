@@ -12,14 +12,22 @@ def cell(buf, cols, r, c):
     return buf[r * cols + c]
 
 
-def resize(buf, old_cols, old_rows, cols, rows, scrollback: list[list]):
-    """Returns (new_buf, row_delta, scrollback)."""
+def resize(buf, old_cols, old_rows, cols, rows, scrollback: list[list], cursor_row=None):
+    """Returns (new_buf, row_delta, scrollback). The cursor defaults to the last row."""
+    if cursor_row is None:
+        cursor_row = old_rows - 1
     next_buf = [""] * (cols * rows)
     copy_cols = min(cols, old_cols)
     row_delta = 0
 
     if rows < old_rows:
-        drop = old_rows - rows
+        # Unused rows below the cursor are given up before any content scrolls away.
+        last_used = max(0, min(cursor_row, old_rows - 1))
+        for r in range(old_rows - 1, last_used, -1):
+            if any(cell(buf, old_cols, r, c) for c in range(old_cols)):
+                last_used = r
+                break
+        drop = max(0, last_used - (rows - 1))
         row_delta = -drop
         for i in range(drop):
             line = [""] * cols
@@ -30,19 +38,18 @@ def resize(buf, old_cols, old_rows, cols, rows, scrollback: list[list]):
             for c in range(copy_cols):
                 next_buf[r * cols + c] = cell(buf, old_cols, r + drop, c)
     elif rows > old_rows:
-        want = rows - old_rows
-        take = min(want, len(scrollback))
-        blank = want - take
-        row_delta = want
+        # Rows the scrollback cannot fill stay blank at the bottom.
+        take = min(rows - old_rows, len(scrollback))
+        row_delta = take
         for i in range(take):
             line = scrollback[len(scrollback) - take + i]
             for c in range(min(cols, len(line))):
-                next_buf[(blank + i) * cols + c] = line[c]
+                next_buf[i * cols + c] = line[c]
         if take:
             del scrollback[-take:]
         for r in range(old_rows):
             for c in range(copy_cols):
-                next_buf[(want + r) * cols + c] = cell(buf, old_cols, r, c)
+                next_buf[(take + r) * cols + c] = cell(buf, old_cols, r, c)
     else:
         for r in range(rows):
             for c in range(copy_cols):
@@ -87,6 +94,16 @@ def main() -> None:
     buf_s, _, scrollback = resize(buf, 8, 8, 8, 5, scrollback)
     assert row_labels(buf_s, 8, 5) != ["R0", "R1", "R2", "R3", "R4"]
     assert row_labels(buf_s, 8, 5) == ["R3", "R4", "R5", "R6", "R7"]
+
+    # A mostly empty screen keeps its content in place in both directions
+    buf = make_grid(8, 8, lambda r, c: f"R{r}" if r < 2 else "")
+    scrollback = []
+    buf_s, delta, scrollback = resize(buf, 8, 8, 8, 5, scrollback, cursor_row=1)
+    assert delta == 0 and scrollback == []
+    assert row_labels(buf_s, 8, 5) == ["R0", "R1", "", "", ""]
+    buf_g, delta, scrollback = resize(buf_s, 8, 5, 8, 8, scrollback, cursor_row=1)
+    assert delta == 0
+    assert row_labels(buf_g, 8, 8) == ["R0", "R1"] + [""] * 6
 
     print("OK: resize grid preserves bottom on shrink and restores from scrollback on grow")
 

@@ -7,6 +7,7 @@
 
 #include "CryptoEngine.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QHash>
 #include <QMetaType>
@@ -50,7 +51,11 @@ QString keyContentKey(const StoredKey& k)
     if (name.isEmpty() && k.pem.isEmpty()) {
         return {};
     }
-    return name + QLatin1Char('\n') + QString::fromLatin1(k.pem.left(64).toHex());
+    // Hash the whole key: the first bytes of every OpenSSH key are an identical
+    // header, so comparing a prefix would treat different keys as duplicates.
+    return name + QLatin1Char('\n')
+        + QString::fromLatin1(QCryptographicHash::hash(k.pem.trimmed(),
+                                                       QCryptographicHash::Sha256).toHex());
 }
 
 /**
@@ -88,6 +93,7 @@ SyncPayload dedupePayload(const SyncPayload& in)
 
     QHash<QString, StoredKey> keysById;
     QHash<QString, QString> keyContentToId;
+    QHash<QString, QString> replacedKeyIds; // dropped duplicate id → kept id
     QVector<StoredKey> keys;
     keys.reserve(in.keys.size());
     for (StoredKey k : in.keys) {
@@ -99,6 +105,7 @@ SyncPayload dedupePayload(const SyncPayload& in)
         }
         const QString ck = keyContentKey(k);
         if (!ck.isEmpty() && keyContentToId.contains(ck)) {
+            replacedKeyIds.insert(k.id, keyContentToId.value(ck));
             continue;
         }
         keysById.insert(k.id, k);
@@ -108,6 +115,14 @@ SyncPayload dedupePayload(const SyncPayload& in)
         keys.append(k);
     }
     out.keys = keys;
+
+    // Profiles must follow the surviving copy of a dropped duplicate key.
+    for (SessionProfile& p : out.profiles) {
+        const auto it = replacedKeyIds.constFind(p.privateKeyId);
+        if (it != replacedKeyIds.constEnd()) {
+            p.privateKeyId = it.value();
+        }
+    }
     return out;
 }
 
@@ -123,59 +138,24 @@ SyncPayload mergeSnapshots(const SyncPayload& local, const SyncPayload& remote)
     // are not the same connection (host/port/user) as something already remote.
     // That stops "same host, new UUID" duplicates after join / re-seed.
     SyncPayload combined = remote;
+    // Content duplicates are dropped by dedupePayload(), which keeps the first
+    // (remote) copy and re-points profiles at the surviving key.
     QSet<QString> seenIds;
-    QSet<QString> seenContent;
     for (const SessionProfile& p : remote.profiles) {
-        if (!p.id.isEmpty()) {
-            seenIds.insert(p.id);
-        }
-        const QString ck = profileContentKey(p);
-        if (!ck.isEmpty()) {
-            seenContent.insert(ck);
-        }
+        seenIds.insert(p.id);
     }
     for (const SessionProfile& p : local.profiles) {
-        if (!p.id.isEmpty() && seenIds.contains(p.id)) {
-            continue;
-        }
-        const QString ck = profileContentKey(p);
-        if (!ck.isEmpty() && seenContent.contains(ck)) {
-            continue;
-        }
-        combined.profiles.append(p);
-        if (!p.id.isEmpty()) {
-            seenIds.insert(p.id);
-        }
-        if (!ck.isEmpty()) {
-            seenContent.insert(ck);
+        if (p.id.isEmpty() || !seenIds.contains(p.id)) {
+            combined.profiles.append(p);
         }
     }
-
     QSet<QString> seenKeyIds;
-    QSet<QString> seenKeyContent;
     for (const StoredKey& k : remote.keys) {
-        if (!k.id.isEmpty()) {
-            seenKeyIds.insert(k.id);
-        }
-        const QString ck = keyContentKey(k);
-        if (!ck.isEmpty()) {
-            seenKeyContent.insert(ck);
-        }
+        seenKeyIds.insert(k.id);
     }
     for (const StoredKey& k : local.keys) {
-        if (!k.id.isEmpty() && seenKeyIds.contains(k.id)) {
-            continue;
-        }
-        const QString ck = keyContentKey(k);
-        if (!ck.isEmpty() && seenKeyContent.contains(ck)) {
-            continue;
-        }
-        combined.keys.append(k);
-        if (!k.id.isEmpty()) {
-            seenKeyIds.insert(k.id);
-        }
-        if (!ck.isEmpty()) {
-            seenKeyContent.insert(ck);
+        if (k.id.isEmpty() || !seenKeyIds.contains(k.id)) {
+            combined.keys.append(k);
         }
     }
 
@@ -186,6 +166,73 @@ SyncPayload mergeSnapshots(const SyncPayload& local, const SyncPayload& remote)
     }
 
     return dedupePayload(combined);
+}
+
+QByteArray fingerprintOf(const SessionProfile& p)
+{
+    SyncPayload one;
+    one.profiles.append(p);
+    return SyncPayloadCodec::toJson(one);
+}
+
+QByteArray fingerprintOf(const StoredKey& k)
+{
+    SyncPayload one;
+    one.keys.append(k);
+    return SyncPayloadCodec::toJson(one);
+}
+
+/** Per-item three-way merge: whichever side changed since `base` wins, local first. */
+template <typename T>
+QVector<T> mergeItems(const QVector<T>& base, const QVector<T>& local, const QVector<T>& remote)
+{
+    QHash<QString, QByteArray> baseById;
+    for (const T& item : base) {
+        baseById.insert(item.id, fingerprintOf(item));
+    }
+    QHash<QString, T> remoteById;
+    for (const T& item : remote) {
+        remoteById.insert(item.id, item);
+    }
+
+    QVector<T> out;
+    QSet<QString> localIds;
+    for (const T& item : local) {
+        localIds.insert(item.id);
+        const auto was = baseById.constFind(item.id);
+        const bool changedHere = was == baseById.constEnd() || was.value() != fingerprintOf(item);
+        if (changedHere) {
+            out.append(item);
+        } else if (remoteById.contains(item.id)) {
+            out.append(remoteById.value(item.id));
+        } // else: untouched here and deleted on another device
+    }
+    for (const T& item : remote) {
+        if (localIds.contains(item.id)) {
+            continue;
+        }
+        const auto was = baseById.constFind(item.id);
+        // Skip only what this device deleted and nobody else has edited since.
+        if (was == baseById.constEnd() || was.value() != fingerprintOf(item)) {
+            out.append(item);
+        }
+    }
+    return out;
+}
+
+/** Combine a newer remote revision with local changes that were never uploaded. */
+SyncPayload mergeUnsynced(const SyncPayload& base, bool haveBase, const SyncPayload& local,
+                          const SyncPayload& remote)
+{
+    SyncPayload out = remote;
+    out.profiles = mergeItems(base.profiles, local.profiles, remote.profiles);
+    out.keys = mergeItems(base.keys, local.keys, remote.keys);
+    const bool notesChangedHere = haveBase ? local.notesMarkdown != base.notesMarkdown
+                                           : !local.notesMarkdown.trimmed().isEmpty();
+    if (notesChangedHere) {
+        out.notesMarkdown = local.notesMarkdown;
+    }
+    return dedupePayload(out);
 }
 } // namespace
 
@@ -198,6 +245,15 @@ SyncController::SyncController(QObject* parent)
     m_pollTimer->setTimerType(Qt::VeryCoarseTimer);
     m_pollTimer->setSingleShot(false);
     connect(m_pollTimer, &QTimer::timeout, this, &SyncController::onPollTick);
+
+    m_reconnectTimer = new QTimer(this);
+    m_reconnectTimer->setSingleShot(true);
+    connect(m_reconnectTimer, &QTimer::timeout, this, [this]() {
+        if (m_state == State::Disabled && !m_paused && m_key.isValid()) {
+            restoreExisting(SyncKeyCodec::encode(m_key), m_token);
+        }
+    });
+    m_unsynced = SyncConfig::hasUnsyncedChanges();
 }
 
 SyncController::~SyncController()
@@ -306,6 +362,7 @@ void SyncController::createSync(const QString& token, const QString& gistDescrip
         emit errorOccurred(QStringLiteral("Wait for the current GitHub request to finish, then try again."));
         return;
     }
+    m_reconnectTimer->stop();
     startWorker();
     setState(State::Connecting);
     m_paused = false;
@@ -325,7 +382,10 @@ void SyncController::createSync(const QString& token, const QString& gistDescrip
 
     QByteArray encrypted;
     try {
-        encrypted = SyncCrypto::encryptPayload(m_key, serializeWithFraming()).toBase64();
+        const QByteArray plain = serializeWithFraming();
+        encrypted = SyncCrypto::encryptPayload(m_key, plain).toBase64();
+        m_inFlight = SyncPayloadCodec::fromJson(plain, nullptr);
+        m_unsynced = false;
     } catch (const CryptoEngine::CryptoError& e) {
         setState(State::Disabled);
         emit errorOccurred(QStringLiteral("Could not encrypt the sync payload: %1").arg(e.message));
@@ -368,9 +428,11 @@ void SyncController::beginJoin(const QString& syncKeyText, const QString& token,
         emit errorOccurred(QStringLiteral("Wait for the current GitHub request to finish, then try again."));
         return;
     }
+    m_reconnectTimer->stop();
     startWorker();
     setState(State::Connecting);
     m_paused = false;
+    m_haveBase = false;
     m_key = parsed;
     m_key.token = effectiveToken.toUtf8();
     m_token = effectiveToken;
@@ -400,7 +462,12 @@ void SyncController::testToken(const QString& token)
 void SyncController::disable()
 {
     m_pollTimer->stop();
+    m_reconnectTimer->stop();
     setState(State::Disabled);
+    m_haveBase = false;
+    m_base = SyncPayload{};
+    m_inFlight = SyncPayload{};
+    setUnsynced(false);
     m_key = SyncKey{};
     m_token.clear();
     m_tokenLocal = false;
@@ -420,12 +487,14 @@ void SyncController::setPaused(bool paused)
     m_paused = paused;
     if (paused) {
         m_pollTimer->stop();
+        m_reconnectTimer->stop();
         emit statusMessage(QStringLiteral("Sync paused on this machine. Local data is unchanged."));
         return;
     }
     if (m_state == State::Active) {
         startPollTimer();
         emit statusMessage(QStringLiteral("Sync resumed."));
+        pullNow(); // catch up, then upload anything changed while paused
     }
 }
 
@@ -442,12 +511,27 @@ void SyncController::pullNow()
     emit requestPull(m_key, m_token, m_filename);
 }
 
+void SyncController::markLocalChanged()
+{
+    setUnsynced(true);
+}
+
+void SyncController::setUnsynced(bool unsynced)
+{
+    m_unsynced = unsynced;
+    if (SyncConfig::hasUnsyncedChanges() != unsynced) {
+        SyncConfig::setHasUnsyncedChanges(unsynced);
+    }
+}
+
 void SyncController::pushNow()
 {
-    if (m_state == State::Disabled || m_key.gistId.isEmpty() || !m_tokenLocal || m_paused) {
-        return;
-    }
-    push();
+    // Remember the change even when it cannot be sent now (offline, paused, or
+    // still connecting); it goes out after the next successful pull.
+    markLocalChanged();
+    // Pull first so changes made on another device since the last poll are merged
+    // instead of being overwritten by this snapshot.
+    pullNow();
 }
 
 void SyncController::syncNow()
@@ -474,7 +558,11 @@ void SyncController::push()
     startWorker();
     QByteArray encrypted;
     try {
-        encrypted = SyncCrypto::encryptPayload(m_key, serializeWithFraming()).toBase64();
+        const QByteArray plain = serializeWithFraming();
+        encrypted = SyncCrypto::encryptPayload(m_key, plain).toBase64();
+        m_inFlight = SyncPayloadCodec::fromJson(plain, nullptr);
+        // Cleared on disk only once the upload is confirmed.
+        m_unsynced = false;
     } catch (const CryptoEngine::CryptoError& e) {
         emit errorOccurred(QStringLiteral("Could not encrypt the sync payload: %1").arg(e.message));
         return;
@@ -485,13 +573,8 @@ void SyncController::push()
 
 void SyncController::flushQueuedPush()
 {
-    if (m_syncNowQueued) {
+    if (m_syncNowQueued || m_pushQueued || m_unsynced) {
         m_syncNowQueued = false;
-        m_pushQueued = false;
-        push();
-        return;
-    }
-    if (m_pushQueued) {
         m_pushQueued = false;
         push();
     }
@@ -514,6 +597,7 @@ void SyncController::onCreateFinished(bool ok, const QString& gistId, const QStr
     }
     m_pending = PendingOp::None;
     if (!ok) {
+        setUnsynced(true);
         setState(State::Disabled);
         emit errorOccurred(QStringLiteral("Could not create the sync gist: %1").arg(error));
         return;
@@ -522,10 +606,13 @@ void SyncController::onCreateFinished(bool ok, const QString& gistId, const QStr
     SyncConfig::setSyncKeyText(SyncKeyCodec::encode(m_key));
     m_lastKnownRev = std::max(m_lastKnownRev, 1);
     SyncConfig::setLastKnownRev(m_lastKnownRev);
-    m_connectedOnce = true;
+    m_base = m_inFlight;
+    m_haveBase = true;
+    setUnsynced(m_unsynced);
     setState(State::Active);
     startPollTimer();
     emit statusMessage(QStringLiteral("Sync created. Share the key below with other devices."));
+    flushQueuedPush();
 }
 
 void SyncController::onPushFinished(bool ok, const QString& error)
@@ -535,10 +622,16 @@ void SyncController::onPushFinished(bool ok, const QString& error)
     }
     m_pending = PendingOp::None;
     if (!ok) {
+        // Retried after the next successful poll.
+        setUnsynced(true);
+        m_pushQueued = false;
+        m_syncNowQueued = false;
         emit errorOccurred(QStringLiteral("Upload failed: %1").arg(error));
-        flushQueuedPush();
         return;
     }
+    m_base = m_inFlight;
+    m_haveBase = true;
+    setUnsynced(m_unsynced); // may have been set again while uploading
     ++m_lastKnownRev;
     SyncConfig::setLastKnownRev(m_lastKnownRev);
     emit statusMessage(QStringLiteral("Changes uploaded."));
@@ -561,6 +654,10 @@ void SyncController::onPullFinished(bool ok, bool notFound, const QString& body,
             emit errorOccurred(op == PendingOp::Join
                                    ? QStringLiteral("Could not join the sync: %1").arg(error)
                                    : QStringLiteral("Could not reconnect to sync: %1").arg(error));
+            if (op == PendingOp::Pull && !m_paused) {
+                // Typically no network yet at startup — keep trying.
+                m_reconnectTimer->start(m_pollIntervalSec * 1000);
+            }
         } else {
             emit errorOccurred(QStringLiteral("Sync check failed: %1").arg(error));
         }
@@ -594,7 +691,24 @@ void SyncController::onPullFinished(bool ok, bool notFound, const QString& body,
     }
 
     const bool joining = (op == PendingOp::Join);
-    reconcileFromRemote(remote, joining);
+    if (!reconcileFromRemote(remote, joining)) {
+        // The remote data could not be stored. Uploading the local snapshot now
+        // would erase it for everyone, so stop here and retry on the next poll.
+        m_pushQueued = false;
+        m_syncNowQueued = false;
+        if (joining) {
+            setState(State::Disabled);
+        }
+        emit errorOccurred(QStringLiteral("Synchronized data could not be saved on this machine."));
+        if (joining) {
+            return;
+        }
+        if (m_state == State::Connecting) {
+            setState(State::Active);
+            startPollTimer();
+        }
+        return;
+    }
 
     if (joining) {
         SyncConfig::setSyncKeyText(SyncKeyCodec::encode(m_key));
@@ -636,7 +750,7 @@ SyncPayload SyncController::currentLocalPayload() const
     return SyncPayloadCodec::fromJson(m_serialize(), &ok);
 }
 
-void SyncController::reconcileFromRemote(const SyncPayload& remote, bool joining)
+bool SyncController::reconcileFromRemote(const SyncPayload& remote, bool joining)
 {
     const bool remoteEmpty = remote.profiles.isEmpty() && remote.keys.isEmpty()
         && remote.notesMarkdown.trimmed().isEmpty()
@@ -649,7 +763,7 @@ void SyncController::reconcileFromRemote(const SyncPayload& remote, bool joining
     if (remoteEmpty && localHasData) {
         if (joining || m_lastKnownRev == 0 || remote.rev <= m_lastKnownRev) {
             m_pushQueued = true;
-            return;
+            return true;
         }
         // A strictly newer empty revision is a real "delete everything" from
         // another device — fall through and apply it.
@@ -665,19 +779,24 @@ void SyncController::reconcileFromRemote(const SyncPayload& remote, bool joining
         if (m_apply) {
             applied = m_apply(SyncPayloadCodec::toJson(merged));
         }
+        if (!applied) {
+            return false;
+        }
         m_lastKnownRev = std::max(m_lastKnownRev, merged.rev);
         SyncConfig::setLastKnownRev(m_lastKnownRev);
-        if (applied) {
-            emit dataUpdated();
-            emit statusMessage(QStringLiteral("Merged local and remote sessions."));
-        }
+        emit dataUpdated();
+        emit statusMessage(QStringLiteral("Merged local and remote sessions."));
         // Always push after join so the healed/deduped snapshot becomes canonical.
         m_pushQueued = true;
-        return;
+        return true;
     }
 
     const bool remoteNewer = remote.rev > m_lastKnownRev;
     if (!remoteNewer) {
+        if (!m_haveBase && remote.rev == m_lastKnownRev) {
+            m_base = remote;
+            m_haveBase = true;
+        }
         // Heal duplicates that may already live locally (or only on the gist)
         // after an older buggy join — even when the revision did not advance.
         const SyncPayload localClean = dedupePayload(local);
@@ -702,25 +821,32 @@ void SyncController::reconcileFromRemote(const SyncPayload& remote, bool joining
             // duplicates on the next pull from another machine.
             m_pushQueued = true;
         }
-        return;
+        return true;
     }
 
-    SyncPayload toApply = dedupePayload(remote);
+    // Local edits that never reached the gist must survive a newer revision.
+    const bool mergeLocal = m_unsynced && localHasData;
+    SyncPayload toApply = mergeLocal ? mergeUnsynced(m_base, m_haveBase, local, remote)
+                                     : dedupePayload(remote);
     bool applied = false;
     if (m_apply) {
         applied = m_apply(SyncPayloadCodec::toJson(toApply));
     }
+    if (!applied) {
+        return false;
+    }
+    m_base = remote;
+    m_haveBase = true;
     m_lastKnownRev = std::max(m_lastKnownRev, remote.rev);
     SyncConfig::setLastKnownRev(m_lastKnownRev);
 
-    if (applied) {
-        emit dataUpdated();
-        emit statusMessage(QStringLiteral("Newer data downloaded from sync."));
-    }
+    emit dataUpdated();
+    emit statusMessage(QStringLiteral("Newer data downloaded from sync."));
     // If the gist still carried host duplicates, push the cleaned snapshot back.
-    if (payloadShrunk(remote, toApply)) {
+    if (mergeLocal || payloadShrunk(remote, toApply)) {
         m_pushQueued = true;
     }
+    return true;
 }
 
 QByteArray SyncController::serializeWithFraming()

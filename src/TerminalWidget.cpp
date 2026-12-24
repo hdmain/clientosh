@@ -44,7 +44,7 @@ QVector<int> parseParams(const QByteArray& params)
     bool hasDigit = false;
     for (unsigned char c : params) {
         if (c >= '0' && c <= '9') {
-            value = value * 10 + (c - '0');
+            value = qMin(value * 10 + (c - '0'), 1000000); // hostile input must not overflow
             hasDigit = true;
         } else if (c == ';' || c == ':') {
             // ':' is the ISO 8613-6 subparameter separator (38:2:R:G:B, 38:5:N)
@@ -80,6 +80,10 @@ QVector<int> parseSgrParams(const QByteArray& params)
             out.append(sub.value(1) == 0 ? 24 : 4);
         } else if (head == 58) {
             // underline colour: ignored
+        } else if ((head == 38 || head == 48) && sub.value(1) == 2 && sub.size() >= 6) {
+            // 38:2:Cs:R:G:B - drop the colour-space id so that applySgr() only
+            // ever sees the unambiguous 38;2;R;G;B form.
+            out << head << 2 << sub[3] << sub[4] << sub[5];
         } else {
             out += sub;
         }
@@ -106,7 +110,7 @@ int utf8ExpectedLength(unsigned char lead)
 
 bool decodeUtf8(const QByteArray& bytes, char32_t* out)
 {
-    const int n = bytes.size();
+    const int n = int(bytes.size());
     if (n <= 0) {
         return false;
     }
@@ -222,7 +226,7 @@ void TerminalWidget::applyAppearanceFromSettings()
     const qreal newOpacity = AppSettings::terminalBgOpacity();
 
     if (!bgImagePath.isEmpty()) {
-        if (m_bgImagePixmap.isNull() || m_bgBlurRadius != newBlur) {
+        if (m_bgImagePixmap.isNull() || m_bgBlurRadius != newBlur || m_bgImagePath != bgImagePath) {
             QImage img(bgImagePath);
             if (!img.isNull()) {
                 // Simple blur approximation: scale down then up.
@@ -242,6 +246,7 @@ void TerminalWidget::applyAppearanceFromSettings()
     } else {
         m_bgImagePixmap = QPixmap();
     }
+    m_bgImagePath = bgImagePath;
     m_bgBlurRadius = newBlur;
     m_bgOpacity = newOpacity;
 
@@ -471,11 +476,20 @@ void TerminalWidget::resizeGrid(int cols, int rows)
     const bool fullHeightMainScrollRegion = m_mainScrollTop == 0
         && m_mainScrollBottom == oldRows - 1;
 
+    if (cols != oldCols) {
+        // Selection indices are line * columns + column.
+        m_selAnchor = -1;
+        m_selStart = -1;
+        m_selEnd = -1;
+    }
+
     // Returns how many rows the surviving content moved down (negative = up).
     // Primary screen: shrinking pushes top lines into scrollback; growing pulls
     // them back — so resize no longer deletes the bottom of the viewport.
-    auto resizeBuf = [&](QVector<Cell>& buf, bool useScrollback) -> int {
-        QVector<Cell> next(cols * rows);
+    // Unused rows below the cursor are given up first, so a mostly empty screen
+    // keeps its content in place instead of losing it to the scrollback.
+    auto resizeBuf = [&](QVector<Cell>& buf, bool useScrollback, int cursorRow) -> int {
+        QVector<Cell> next(cols * rows, makeBlankCell());
         if (buf.isEmpty() || oldCols <= 0 || oldRows <= 0
             || buf.size() < oldCols * oldRows) {
             buf = std::move(next);
@@ -486,12 +500,23 @@ void TerminalWidget::resizeGrid(int cols, int rows)
         int rowDelta = 0;
 
         if (rows < oldRows) {
-            // Keep the bottom of the screen (cursor / recent output).
-            const int drop = oldRows - rows;
+            // Keep the cursor row (recent output) on screen.
+            int lastUsed = qBound(0, cursorRow, oldRows - 1);
+            for (int r = oldRows - 1; r > lastUsed; --r) {
+                bool blank = true;
+                for (int c = 0; c < oldCols && blank; ++c) {
+                    const Cell& cell = buf[r * oldCols + c];
+                    blank = (cell.ch == U' ' && !cell.inverse && cell.bg == m_defaultBg.rgb());
+                }
+                if (!blank) {
+                    lastUsed = r;
+                }
+            }
+            const int drop = qMax(0, lastUsed - (rows - 1));
             rowDelta = -drop;
             if (useScrollback) {
                 for (int i = 0; i < drop; ++i) {
-                    QVector<Cell> line(cols);
+                    QVector<Cell> line(cols, makeBlankCell());
                     for (int c = 0; c < copyCols; ++c) {
                         line[c] = buf[i * oldCols + c];
                     }
@@ -510,14 +535,14 @@ void TerminalWidget::resizeGrid(int cols, int rows)
         } else if (rows > oldRows) {
             const int want = rows - oldRows;
             if (useScrollback) {
-                const int take = qMin(want, m_scrollback.size());
-                const int blank = want - take;
-                rowDelta = want;
+                // Rows the scrollback cannot fill stay blank at the bottom.
+                const int take = qMin(want, int(m_scrollback.size()));
+                rowDelta = take;
                 for (int i = 0; i < take; ++i) {
                     const QVector<Cell>& line = m_scrollback[m_scrollback.size() - take + i];
-                    const int lineCols = qMin(cols, line.size());
+                    const int lineCols = qMin(cols, int(line.size()));
                     for (int c = 0; c < lineCols; ++c) {
-                        next[(blank + i) * cols + c] = line[c];
+                        next[i * cols + c] = line[c];
                     }
                 }
                 if (take > 0) {
@@ -528,7 +553,7 @@ void TerminalWidget::resizeGrid(int cols, int rows)
                 }
                 for (int r = 0; r < oldRows; ++r) {
                     for (int c = 0; c < copyCols; ++c) {
-                        next[(want + r) * cols + c] = buf[r * oldCols + c];
+                        next[(take + r) * cols + c] = buf[r * oldCols + c];
                     }
                 }
             } else {
@@ -554,15 +579,15 @@ void TerminalWidget::resizeGrid(int cols, int rows)
     int activeDelta = 0;
     int mainDelta = 0;
     if (m_altScreen) {
-        activeDelta = resizeBuf(m_cells, false);
+        activeDelta = resizeBuf(m_cells, false, m_cy);
         if (m_mainCells.size() == oldCols * oldRows) {
-            mainDelta = resizeBuf(m_mainCells, true);
+            mainDelta = resizeBuf(m_mainCells, true, m_mainCy);
         }
         m_altCells = m_cells;
     } else {
-        activeDelta = resizeBuf(m_cells, true);
+        activeDelta = resizeBuf(m_cells, true, m_cy);
         if (m_altCells.size() == oldCols * oldRows) {
-            resizeBuf(m_altCells, false);
+            resizeBuf(m_altCells, false, 0);
         }
         m_mainCells = m_cells;
         mainDelta = activeDelta;
@@ -574,6 +599,9 @@ void TerminalWidget::resizeGrid(int cols, int rows)
     m_cy = qBound(0, m_cy + activeDelta, m_rows - 1);
     m_mainCx = qBound(0, m_mainCx, m_cols - 1);
     m_mainCy = qBound(0, m_mainCy + mainDelta, m_rows - 1);
+    // The saved cursors must follow the text they were saved next to.
+    m_savedCy = qBound(0, m_savedCy + activeDelta, m_rows - 1);
+    m_decSavedCy = qBound(0, m_decSavedCy + mainDelta, m_rows - 1);
 
     // A normal full-screen terminal region must grow again after a temporary
     // shrink (notably the 2 px -> 50% splitter opening animation). Previously
@@ -599,7 +627,11 @@ void TerminalWidget::resizeGrid(int cols, int rows)
 
     for (QVector<Cell>& line : m_scrollback) {
         if (line.size() != cols) {
+            const int had = int(line.size());
             line.resize(cols);
+            for (int c = had; c < cols; ++c) {
+                line[c] = makeBlankCell();
+            }
         }
     }
     m_viewOffset = qMin(m_viewOffset, maxViewOffset());
@@ -655,6 +687,8 @@ void TerminalWidget::resetTerminalState()
     m_cx = 0;
     m_cy = 0;
     m_pendingWrap = false;
+    m_cursorVisible = true;
+    m_insertMode = false;
     m_originMode = false;
     m_autoWrap = true;
     m_altScreen = false;
@@ -688,8 +722,10 @@ void TerminalWidget::resetTerminalState()
 
 void TerminalWidget::estimatePtySize(int* cols, int* rows) const
 {
+    // Always reserve the scrollbar's width: it appears with the first line of
+    // history and would otherwise cover the last columns.
     int w = width();
-    if (m_vScroll && m_vScroll->isVisible()) {
+    if (m_vScroll) {
         w -= m_vScroll->sizeHint().width();
     }
     *cols = qMax(20, w / cellWidth());
@@ -715,6 +751,8 @@ void TerminalWidget::scrollUp(int n)
     const int bottom = m_scrollBottom;
     const int height = bottom - top + 1;
     n = qBound(1, n, height);
+
+    m_lastPutCx = -1; // the cell a combining mark would attach to has moved
 
     if (!m_altScreen && top == 0) {
         pushScrollbackLines(top, n);
@@ -936,12 +974,9 @@ int TerminalWidget::charDisplayWidth(char32_t ucs) const
     }
 
     // Non-spacing / enclosing combining marks (incl. keycap U+20E3)
-    const QString s = QString::fromUcs4(&ucs, 1);
-    if (!s.isEmpty()) {
-        const QChar::Category cat = s.at(0).category();
-        if (cat == QChar::Mark_NonSpacing || cat == QChar::Mark_Enclosing) {
-            return 0;
-        }
+    const QChar::Category cat = QChar::category(ucs);
+    if (cat == QChar::Mark_NonSpacing || cat == QChar::Mark_Enclosing) {
+        return 0;
     }
 
     // Wide: CJK, fullwidth, and emoji presentation (Unicode TR#11 / emoji defaults)
@@ -1009,11 +1044,20 @@ bool TerminalWidget::attachCombining(char32_t ch)
     if (m_lastPutCx < 0 || m_lastPutCy < 0 || m_lastPutCy >= m_rows || m_lastPutCx >= m_cols) {
         return false;
     }
+    // Only join when the cursor still sits right behind that character.
+    if (m_lastPutCy != m_cy || m_cx != qMin(m_lastPutCx + m_lastPutWidth, m_cols - 1)) {
+        return false;
+    }
     Cell& base = cellAt(m_lastPutCy, m_lastPutCx);
     if (base.wideCont || base.ch == 0) {
         return false;
     }
 
+    constexpr int kMaxMarks = 32; // a cell must not grow without bound
+    if (base.marks.size() >= kMaxMarks) {
+        m_zwjPending = false;
+        return true;
+    }
     base.marks += QString::fromUcs4(&ch, 1);
     m_zwjPending = (ch == 0x200D);
 
@@ -1073,11 +1117,11 @@ void TerminalWidget::putChar(char32_t ch)
 
     // Regional indicators: pair into one flag grapheme when possible
     if (ch >= 0x1F1E6 && ch <= 0x1F1FF
-        && m_lastPutCx >= 0 && m_lastPutCy == m_cy
+        && m_lastPutCx >= 0 && m_lastPutCy == m_cy && m_cy < m_rows
         && m_lastPutCx < m_cols) {
         Cell& prev = cellAt(m_lastPutCy, m_lastPutCx);
-        if (!prev.wideCont && prev.ch >= 0x1F1E6 && prev.ch <= 0x1F1FF && prev.marks.isEmpty()) {
-            attachCombining(ch);
+        if (!prev.wideCont && prev.ch >= 0x1F1E6 && prev.ch <= 0x1F1FF && prev.marks.isEmpty()
+            && attachCombining(ch)) {
             return;
         }
     }
@@ -1111,6 +1155,23 @@ void TerminalWidget::putChar(char32_t ch)
     if (width > 1 && m_cx + width > m_cols && m_autoWrap) {
         carriageReturn();
         newLine();
+    }
+
+    if (m_insertMode) { // IRM: shift the rest of the line right
+        for (int c = m_cols - 1; c >= m_cx + width; --c) {
+            cellAt(m_cy, c) = cellAt(m_cy, c - width);
+        }
+    }
+    // Overwriting one half of a wide glyph blanks its other half.
+    if (m_cx > 0 && cellAt(m_cy, m_cx).wideCont) {
+        Cell& lead = cellAt(m_cy, m_cx - 1);
+        lead.ch = U' ';
+        lead.marks.clear();
+    }
+    if (m_cx + width < m_cols && cellAt(m_cy, m_cx + width).wideCont) {
+        Cell& tail = cellAt(m_cy, m_cx + width);
+        tail.ch = U' ';
+        tail.wideCont = false;
     }
 
     Cell& cell = cellAt(m_cy, m_cx);
@@ -1327,7 +1388,7 @@ void TerminalWidget::enterAltScreen(bool clear)
         m_mainScrollTop = m_scrollTop;
         m_mainScrollBottom = m_scrollBottom;
         if (m_altCells.size() != m_cols * m_rows) {
-            m_altCells = QVector<Cell>(m_cols * m_rows);
+            m_altCells = QVector<Cell>(m_cols * m_rows, makeBlankCell());
         }
         m_cells = m_altCells;
         m_altScreen = true;
@@ -1349,11 +1410,15 @@ void TerminalWidget::enterAltScreen(bool clear)
 void TerminalWidget::leaveAltScreen(bool clear)
 {
     if (m_altScreen) {
+        if (clear) {
+            // Clear the alternate buffer - never the primary screen we return to.
+            m_cells.fill(makeBlankCell());
+        }
         m_altCells = m_cells;
         if (m_mainCells.size() == m_cols * m_rows) {
             m_cells = m_mainCells;
         } else {
-            m_cells = QVector<Cell>(m_cols * m_rows);
+            m_cells = QVector<Cell>(m_cols * m_rows, makeBlankCell());
         }
         m_cx = m_mainCx;
         m_cy = m_mainCy;
@@ -1362,11 +1427,6 @@ void TerminalWidget::leaveAltScreen(bool clear)
         m_altScreen = false;
         m_pendingWrap = false;
         clampCursor();
-    }
-    if (clear) {
-        for (Cell& cell : m_cells) {
-            cell = makeBlankCell();
-        }
     }
     m_viewOffset = 0;
     syncScrollBar();
@@ -1380,14 +1440,15 @@ void TerminalWidget::eraseInDisplay(int mode)
         cellAt(r, c).bg = m_attr.bg;
     };
 
-    if (mode == 2 || mode == 3) {
+    if (mode == 3) { // xterm: saved lines only
+        clearScrollback();
+        return;
+    }
+    if (mode == 2) {
         for (int r = 0; r < m_rows; ++r) {
             for (int c = 0; c < m_cols; ++c) {
                 clearCell(r, c);
             }
-        }
-        if (mode == 3) {
-            clearScrollback();
         }
         // VT/xterm: ED2 does not move the cursor
         return;
@@ -1425,6 +1486,8 @@ void TerminalWidget::eraseInLine(int mode)
         from = m_cx;
     } else if (mode == 1) {
         to = m_cx;
+    } else if (mode != 2) {
+        return;
     }
     for (int c = from; c <= to; ++c) {
         cellAt(m_cy, c) = Cell{};
@@ -1458,16 +1521,11 @@ void TerminalWidget::applySgr(const QVector<int>& params)
                 m_attr.fg = xterm256(params[i + 2]).rgb();
                 i += 2;
             } else if (i + 1 < params.size() && params[i + 1] == 2) {
-                // 38;2;R;G;B  or  38:2:R:G:B  or  38:2:Cs:R:G:B
+                // 38;2;R;G;B (parseSgrParams normalises the ':' forms)
                 int r = 0;
                 int g = 0;
                 int b = 0;
-                if (i + 5 < params.size() && params[i + 2] <= 1) {
-                    r = params[i + 3];
-                    g = params[i + 4];
-                    b = params[i + 5];
-                    i += 5;
-                } else if (i + 4 < params.size()) {
+                if (i + 4 < params.size()) {
                     r = params[i + 2];
                     g = params[i + 3];
                     b = params[i + 4];
@@ -1495,12 +1553,7 @@ void TerminalWidget::applySgr(const QVector<int>& params)
                 int r = 0;
                 int g = 0;
                 int b = 0;
-                if (i + 5 < params.size() && params[i + 2] <= 1) {
-                    r = params[i + 3];
-                    g = params[i + 4];
-                    b = params[i + 5];
-                    i += 5;
-                } else if (i + 4 < params.size()) {
+                if (i + 4 < params.size()) {
                     r = params[i + 2];
                     g = params[i + 3];
                     b = params[i + 4];
@@ -1525,6 +1578,7 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
     bool isGt = false;
     bool isLt = false;
     bool isEq = false;
+    bool softReset = false;
     for (unsigned char c : paramsRaw) {
         if (c == '?') {
             isPrivate = true;
@@ -1542,8 +1596,14 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
             isEq = true;
             continue;
         }
-        if (c == '!') {
+        if (c == '!' && finalByte == 'p') {
+            softReset = true;
             continue;
+        }
+        if (c >= 0x20 && c <= 0x2f) {
+            // An intermediate byte selects a different function (e.g. "CSI Ps SP @"
+            // or "CSI ... $ r"), none of which are implemented.
+            return;
         }
         numeric.append(static_cast<char>(c));
     }
@@ -1556,19 +1616,62 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
     // must ignore prefixed sequences.
     const bool prefixed = isPrivate || isGt || isLt || isEq;
 
-    auto cursorRowMin = [&]() { return m_originMode ? m_scrollTop : 0; };
-    auto cursorRowMax = [&]() { return m_originMode ? m_scrollBottom : (m_rows - 1); };
+    if (softReset) { // DECSTR
+        m_cursorVisible = true;
+        m_insertMode = false;
+        m_originMode = false;
+        m_autoWrap = true;
+        m_appCursorKeys = false;
+        m_appKeypad = false;
+        m_scrollTop = 0;
+        m_scrollBottom = m_rows - 1;
+        m_g0 = Charset::Ascii;
+        m_g1 = Charset::DecSpecial;
+        m_gl = 0;
+        m_pendingWrap = false;
+        resetAttributes();
+        return;
+    }
+    // Only these finals have a prefixed form that is handled below.
+    if (prefixed && !QByteArray("JKchlmnrsu").contains(finalByte)) {
+        return;
+    }
+
+    // Vertical moves stop at the scroll margin when starting inside it.
+    auto cursorRowMin = [&]() { return m_cy >= m_scrollTop ? m_scrollTop : 0; };
+    auto cursorRowMax = [&]() { return m_cy <= m_scrollBottom ? m_scrollBottom : (m_rows - 1); };
 
     switch (finalByte) {
+    case 'E': // CNL
+        m_cy = qMin(cursorRowMax(), m_cy + n);
+        carriageReturn();
+        break;
+    case 'F': // CPL
+        m_cy = qMax(cursorRowMin(), m_cy - n);
+        carriageReturn();
+        break;
+    case 'I': // CHT
+        for (int i = 0; i < qMin(n, m_cols); ++i) {
+            tab();
+        }
+        break;
+    case 'Z': // CBT
+        m_pendingWrap = false;
+        for (int i = 0; i < qMin(n, m_cols) && m_cx > 0; ++i) {
+            m_cx = ((m_cx - 1) / 8) * 8;
+        }
+        break;
     case 'A':
         m_pendingWrap = false;
         m_cy = qMax(cursorRowMin(), m_cy - n);
         break;
     case 'B':
+    case 'e': // VPR
         m_pendingWrap = false;
         m_cy = qMin(cursorRowMax(), m_cy + n);
         break;
     case 'C':
+    case 'a': // HPR
         m_pendingWrap = false;
         m_cx = qMin(m_cols - 1, m_cx + n);
         break;
@@ -1577,6 +1680,7 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
         m_cx = qMax(0, m_cx - n);
         break;
     case 'G':
+    case '`': // HPA
         m_pendingWrap = false;
         m_cx = qBound(0, (p1 == 0 ? 1 : p1) - 1, m_cols - 1);
         break;
@@ -1619,6 +1723,9 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
         scrollUp(n);
         break;
     case 'T':
+        if (params.size() > 1) { // highlight mouse tracking, not SD
+            break;
+        }
         scrollDown(n);
         break;
     case 'b': { // REP — repeat last character
@@ -1660,13 +1767,14 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
         }
         break;
     case 'n': { // DSR
+        const int row = m_cy + 1 - (m_originMode ? m_scrollTop : 0);
         if (isPrivate && p1 == 6) {
-            // CPR — cursor position report
-            reply(QStringLiteral("\x1b[%1;%2R").arg(m_cy + 1).arg(m_cx + 1).toLatin1());
-        } else if (p1 == 5) {
+            // DECXCPR — extended cursor position report
+            reply(QStringLiteral("\x1b[?%1;%2R").arg(row).arg(m_cx + 1).toLatin1());
+        } else if (!prefixed && p1 == 5) {
             reply(QByteArray("\x1b[0n")); // terminal OK
-        } else if (p1 == 6) {
-            reply(QStringLiteral("\x1b[%1;%2R").arg(m_cy + 1).arg(m_cx + 1).toLatin1());
+        } else if (!prefixed && p1 == 6) {
+            reply(QStringLiteral("\x1b[%1;%2R").arg(row).arg(m_cx + 1).toLatin1());
         }
         break;
     }
@@ -1720,11 +1828,13 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
                     }
                 } else if (mode == 1049) {
                     if (set) {
-                        m_decSavedCx = m_cx;
-                        m_decSavedCy = m_cy;
-                        m_decSavedAttr = m_attr;
+                        if (!m_altScreen) {
+                            m_decSavedCx = m_cx;
+                            m_decSavedCy = m_cy;
+                            m_decSavedAttr = m_attr;
+                        }
                         enterAltScreen(true);
-                    } else {
+                    } else if (m_altScreen) {
                         leaveAltScreen(true);
                         m_cx = m_decSavedCx;
                         m_cy = m_decSavedCy;
@@ -1747,6 +1857,8 @@ void TerminalWidget::handleCsi(char finalByte, const QByteArray& paramsRaw)
                     m_bracketedPaste = set;
                 }
             }
+        } else if (!prefixed && params.contains(4)) { // IRM — insert mode
+            m_insertMode = set;
         }
         break;
     }
@@ -1816,7 +1928,7 @@ void TerminalWidget::feedByte(unsigned char byte)
             m_seq.clear();
             return;
         }
-        if (byte == '\n') {
+        if (byte == '\n' || byte == 0x0b || byte == 0x0c) { // LF, VT, FF
             newLine();
             return;
         }
@@ -1843,7 +1955,7 @@ void TerminalWidget::feedByte(unsigned char byte)
             m_gl = 0;
             return;
         }
-        if (byte < 0x20) {
+        if (byte < 0x20 || byte == 0x7f) {
             return;
         }
 
@@ -1888,6 +2000,9 @@ void TerminalWidget::feedByte(unsigned char byte)
         return;
 
     case ParseState::Escape:
+        if (byte == 0x1b) { // a new escape cancels the previous one
+            return;
+        }
         if (byte == '[') {
             m_state = ParseState::Csi;
             m_seq.clear();
@@ -1895,6 +2010,7 @@ void TerminalWidget::feedByte(unsigned char byte)
         }
         if (byte == ']') {
             m_state = ParseState::Osc;
+            m_stringEsc = false;
             m_seq.clear();
             return;
         }
@@ -1910,7 +2026,7 @@ void TerminalWidget::feedByte(unsigned char byte)
             m_stringEsc = false;
             return;
         }
-        if (byte == '#' || byte == ' ') {
+        if (byte >= 0x20 && byte <= 0x2f) { // ESC # 8, ESC SP F, ESC % G, ...
             m_state = ParseState::EscSkip;
             return;
         }
@@ -1964,6 +2080,22 @@ void TerminalWidget::feedByte(unsigned char byte)
         return;
 
     case ParseState::Csi:
+        if (byte == 0x1b) { // aborted: a new sequence starts here
+            m_seq.clear();
+            m_state = ParseState::Escape;
+            return;
+        }
+        if (byte == 0x18 || byte == 0x1a) { // CAN / SUB
+            m_seq.clear();
+            m_state = ParseState::Ground;
+            return;
+        }
+        if (byte < 0x20) { // C0 controls take effect inside a CSI sequence
+            m_state = ParseState::Ground;
+            feedByte(byte);
+            m_state = ParseState::Csi;
+            return;
+        }
         if (isCsiFinal(byte)) {
             handleCsi(static_cast<char>(byte), m_seq);
             m_seq.clear();
@@ -1975,25 +2107,13 @@ void TerminalWidget::feedByte(unsigned char byte)
         }
         return;
 
-    case ParseState::Osc:
+    case ParseState::Osc: // titles, colours, clipboard: discarded like the others
         if (byte == 0x07) {
-            m_seq.clear();
+            m_stringEsc = false;
             m_state = ParseState::Ground;
             return;
         }
-        if (byte == 0x1b) {
-            m_seq.append(static_cast<char>(byte));
-            return;
-        }
-        if (!m_seq.isEmpty() && static_cast<unsigned char>(m_seq.back()) == 0x1b && byte == '\\') {
-            m_seq.clear();
-            m_state = ParseState::Ground;
-            return;
-        }
-        if (m_seq.size() < 1024) {
-            m_seq.append(static_cast<char>(byte));
-        }
-        return;
+        Q_FALLTHROUGH();
 
     case ParseState::StringSkip:
         if (m_stringEsc) {
@@ -2019,8 +2139,9 @@ void TerminalWidget::feedByte(unsigned char byte)
         return;
 
     case ParseState::Charset: {
-        const int slot = (m_charsetSlot == '(') ? 0 : 1;
-        designateCharset(slot, static_cast<char>(byte));
+        if (m_charsetSlot == '(' || m_charsetSlot == ')') { // G2/G3 are not used
+            designateCharset(m_charsetSlot == '(' ? 0 : 1, static_cast<char>(byte));
+        }
         m_state = ParseState::Ground;
         return;
     }
@@ -2082,6 +2203,7 @@ void TerminalWidget::clearScrollback()
 {
     m_scrollback.clear();
     m_viewOffset = 0;
+    clearSelection();
     syncScrollBar();
 }
 
@@ -2267,6 +2389,9 @@ void TerminalWidget::shiftSelectionBy(int cellDelta)
 
 bool TerminalWidget::isWordChar(char32_t ch) const
 {
+    if (ch == 0) { // second half of a wide glyph
+        return true;
+    }
     if (ch <= 0x7f) {
         const char c = static_cast<char>(ch);
         return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
@@ -2336,7 +2461,10 @@ void TerminalWidget::pasteClipboard()
         data.replace("\r\n", "\n");
         data.replace('\r', '\n');
         // A literal end-sequence inside the clipboard would terminate paste early.
-        data.replace("\033[201~", QByteArray());
+        // Repeat: removing one occurrence can splice another one together.
+        while (data.contains("\033[201~")) {
+            data.replace("\033[201~", QByteArray());
+        }
         QByteArray wrapped;
         wrapped.reserve(data.size() + 12);
         wrapped += "\033[200~";
@@ -3238,13 +3366,17 @@ void TerminalWidget::mouseReleaseEvent(QMouseEvent* event)
 void TerminalWidget::mouseDoubleClickEvent(QMouseEvent* event)
 {
     if (shouldReportMouse(event)) {
-        // Press/release already handled via normal click stream for TUIs.
-        event->accept();
+        // Qt delivers the second press as a double-click: TUIs need it as a press.
+        mousePressEvent(event);
         return;
     }
 
     if (event->button() == Qt::LeftButton) {
         const QPoint cell = cellFromPos(event->pos());
+        // Count it, so that a third click selects the whole line.
+        m_clickCount = 2;
+        m_lastClickMs = QDateTime::currentMSecsSinceEpoch();
+        m_lastClickCell = cell;
         selectWordAt(cell.y(), cell.x());
         copySelectionToClipboard(false);
         m_selecting = false;
@@ -3431,15 +3563,29 @@ QByteArray TerminalWidget::encodeKey(QKeyEvent* event) const
     const int key = event->key();
     const Qt::KeyboardModifiers mods = event->modifiers()
         & (Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+#ifdef Q_OS_MACOS
+    // Qt maps Command to ControlModifier; the physical Control key is Meta.
+    const bool ctrl = mods & Qt::MetaModifier;
+#else
     const bool ctrl = mods & Qt::ControlModifier;
+#endif
     const bool alt = mods & Qt::AltModifier;
     const bool shift = mods & Qt::ShiftModifier;
     const QString text = event->text();
 
+    // AltGr is reported as Ctrl+Alt on some platforms; the character it
+    // produced (ą, ę, €, @ …) is what the user typed.
+    if (ctrl && alt && !text.isEmpty() && text.at(0).unicode() > 0x20 && text.at(0).unicode() != 0x7f) {
+        return text.toUtf8();
+    }
+
     if (key == Qt::Key_Return || key == Qt::Key_Enter) {
-        return QByteArray("\r");
+        return alt ? QByteArray("\x1b\r") : QByteArray("\r");
     }
     if (key == Qt::Key_Backspace) {
+        if (alt) {
+            return QByteArray("\x1b\x7f");
+        }
         return ctrl ? QByteArray("\x08") : QByteArray("\x7f");
     }
     if (key == Qt::Key_Tab) {
@@ -3452,61 +3598,52 @@ QByteArray TerminalWidget::encodeKey(QKeyEvent* event) const
         return QByteArray("\x1b");
     }
 
-    // Arrows — normal CSI or application SS3
-    if (key == Qt::Key_Up) {
-        return m_appCursorKeys ? QByteArray("\x1bOA") : QByteArray("\x1b[A");
+    // xterm modifier parameter: 1 + Shift(1) + Alt(2) + Ctrl(4)
+    const int mod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+
+    // Cursor keys — normal CSI, application SS3, or CSI 1;mod when modified
+    auto cursorKey = [&](char final) {
+        if (mod > 1) {
+            return QByteArray("\x1b[1;") + QByteArray::number(mod) + final;
+        }
+        return QByteArray(m_appCursorKeys ? "\x1bO" : "\x1b[") + final;
+    };
+    switch (key) {
+    case Qt::Key_Up: return cursorKey('A');
+    case Qt::Key_Down: return cursorKey('B');
+    case Qt::Key_Right: return cursorKey('C');
+    case Qt::Key_Left: return cursorKey('D');
+    case Qt::Key_Home: return cursorKey('H');
+    case Qt::Key_End: return cursorKey('F');
+    default: break;
     }
-    if (key == Qt::Key_Down) {
-        return m_appCursorKeys ? QByteArray("\x1bOB") : QByteArray("\x1b[B");
-    }
-    if (key == Qt::Key_Right) {
-        return m_appCursorKeys ? QByteArray("\x1bOC") : QByteArray("\x1b[C");
-    }
-    if (key == Qt::Key_Left) {
-        return m_appCursorKeys ? QByteArray("\x1bOD") : QByteArray("\x1b[D");
-    }
-    if (key == Qt::Key_Home) {
-        return m_appCursorKeys ? QByteArray("\x1bOH") : QByteArray("\x1b[H");
-    }
-    if (key == Qt::Key_End) {
-        return m_appCursorKeys ? QByteArray("\x1bOF") : QByteArray("\x1b[F");
-    }
-    if (key == Qt::Key_Insert) {
-        return QByteArray("\x1b[2~");
-    }
-    if (key == Qt::Key_Delete) {
-        return QByteArray("\x1b[3~");
-    }
-    if (key == Qt::Key_PageUp) {
-        return QByteArray("\x1b[5~");
-    }
-    if (key == Qt::Key_PageDown) {
-        return QByteArray("\x1b[6~");
+
+    auto tildeKey = [&](int code) {
+        QByteArray seq = QByteArray("\x1b[") + QByteArray::number(code);
+        if (mod > 1) {
+            seq += ';' + QByteArray::number(mod);
+        }
+        return seq + '~';
+    };
+    switch (key) {
+    case Qt::Key_Insert: return tildeKey(2);
+    case Qt::Key_Delete: return tildeKey(3);
+    case Qt::Key_PageUp: return tildeKey(5);
+    case Qt::Key_PageDown: return tildeKey(6);
+    default: break;
     }
 
     // Function keys (xterm defaults)
-    if (key >= Qt::Key_F1 && key <= Qt::Key_F4 && !ctrl && !alt && !shift) {
-        // VT100-style SS3 for F1-F4 is common; also accept CSI forms from apps
-        static const char* fkeys[] = {"\x1bOP", "\x1bOQ", "\x1bOR", "\x1bOS"};
-        return QByteArray(fkeys[key - Qt::Key_F1]);
+    if (key >= Qt::Key_F1 && key <= Qt::Key_F4) {
+        const char final = static_cast<char>('P' + (key - Qt::Key_F1));
+        if (mod > 1) {
+            return QByteArray("\x1b[1;") + QByteArray::number(mod) + final;
+        }
+        return QByteArray("\x1bO") + final;
     }
-    if (key >= Qt::Key_F1 && key <= Qt::Key_F12) {
-        static const int nums[] = {11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24};
-        int n = nums[key - Qt::Key_F1];
-        int mod = 1;
-        if (shift) {
-            mod += 1;
-        }
-        if (alt) {
-            mod += 2;
-        }
-        if (ctrl) {
-            mod += 4;
-        }
-        if (mod == 1) {
-            return QStringLiteral("\x1b[%1~").arg(n).toLatin1();
-        }
-        return QStringLiteral("\x1b[%1;%2~").arg(n).arg(mod).toLatin1();
+    if (key >= Qt::Key_F5 && key <= Qt::Key_F12) {
+        static const int nums[] = {15, 17, 18, 19, 20, 21, 23, 24};
+        return tildeKey(nums[key - Qt::Key_F5]);
     }
 
     // Ctrl+A..Z → ASCII control bytes (needed by TUIs: Ctrl+C, Ctrl+Z, …)
@@ -3525,8 +3662,15 @@ QByteArray TerminalWidget::encodeKey(QKeyEvent* event) const
     if (ctrl && key == Qt::Key_BracketRight) {
         return QByteArray(1, 0x1d);
     }
-    if (ctrl && (key == Qt::Key_Minus || key == Qt::Key_Slash)) {
-        // uncommon; fall through
+    if (ctrl && !alt
+        && (key == Qt::Key_Minus || key == Qt::Key_Underscore || key == Qt::Key_Slash)) {
+        return QByteArray(1, 0x1f); // undo in readline/emacs, "go to line" in nano
+    }
+    if (ctrl && !alt && (key == Qt::Key_AsciiCircum || key == Qt::Key_6)) {
+        return QByteArray(1, 0x1e);
+    }
+    if (ctrl && !alt && (key == Qt::Key_At || key == Qt::Key_2)) {
+        return QByteArray(1, '\0');
     }
 
     // Alt+key → ESC prefix (meta)

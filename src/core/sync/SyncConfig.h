@@ -10,10 +10,9 @@
  * Security contract:
  *   - The GitHub API token is stored only in the OS keyring (via KeyringAdapter),
  *     keyed to this sync. It is never written to the gist or into sync data.
- *   - The portable sync key (which contains the decryption data key) is stored in
- *     QSettings. Even though QSettings is not hardened storage, this is the same
- *     trust domain as the vault's fast metadata and keeps the key local; it is
- *     never uploaded anywhere.
+ *   - The portable sync key (which contains the decryption data key and the token)
+ *     is stored in the keyring as well; keys written to QSettings by older versions
+ *     are moved there on first use. It is never uploaded anywhere.
  *   - Nothing in this struct is ever sent over the network.
  */
 namespace SyncConfig {
@@ -26,7 +25,11 @@ void setEnabled(bool on);
 QString syncKeyText();
 void setSyncKeyText(const QString& text);
 
-/** Resolve the parsed sync key from QSettings (invalid if unset/parse error). */
+/** Whether local changes still have to be uploaded (survives restarts). */
+bool hasUnsyncedChanges();
+void setHasUnsyncedChanges(bool unsynced);
+
+/** Resolve the parsed sync key (invalid if unset/parse error). */
 SyncKey syncKey();
 
 /** Human description of the created gist (informational only). */

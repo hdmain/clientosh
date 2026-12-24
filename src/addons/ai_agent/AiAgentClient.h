@@ -60,4 +60,6 @@ private:
     QString m_assembled;     // full assistant content
     QString m_assembledReasoning;
     bool m_sawStreamEvent = false;
+    QByteArray m_nonSse;     // response lines that are not SSE (plain JSON body)
+    QString m_streamError;   // error object delivered inside the stream
 };

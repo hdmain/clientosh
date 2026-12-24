@@ -8,7 +8,9 @@
 #include <QSet>
 
 #ifdef Q_OS_WIN
-#  define NOMINMAX
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
 #  include <windows.h>
 #else
 #  include <cerrno>
@@ -195,6 +197,13 @@ void SerialSession::run()
     dcb.fRtsControl = dcb.fOutxCtsFlow ? RTS_CONTROL_HANDSHAKE : RTS_CONTROL_ENABLE;
     dcb.fOutX = dcb.fInX = flow == QLatin1String("software");
     dcb.fDtrControl = DTR_CONTROL_ENABLE;
+    // Do not inherit leftovers from the program that used the port before: they can
+    // swallow NUL bytes, ignore input, or make every read fail after a line error.
+    dcb.fOutxDsrFlow = FALSE;
+    dcb.fDsrSensitivity = FALSE;
+    dcb.fNull = FALSE;
+    dcb.fErrorChar = FALSE;
+    dcb.fAbortOnError = FALSE;
     if (!SetCommState(handle, &dcb)) {
         CloseHandle(handle);
         emit errorOccurred(QStringLiteral("unsupported serial settings for %1").arg(device));
@@ -238,6 +247,16 @@ void SerialSession::run()
     const QString parity = profile.serialParity.toLower();
     if (parity == QLatin1String("even")) tio.c_cflag |= PARENB;
     if (parity == QLatin1String("odd")) tio.c_cflag |= PARENB | PARODD;
+    if (parity == QLatin1String("mark") || parity == QLatin1String("space")) {
+#ifdef CMSPAR
+        tio.c_cflag |= PARENB | CMSPAR;
+        if (parity == QLatin1String("mark")) tio.c_cflag |= PARODD;
+#else
+        ::close(handle);
+        emit errorOccurred(QStringLiteral("%1 parity is not supported on this system").arg(parity));
+        return;
+#endif
+    }
     if (profile.serialStopBits == 2) tio.c_cflag |= CSTOPB;
 #ifdef CRTSCTS
     tio.c_cflag &= ~CRTSCTS;
@@ -266,6 +285,10 @@ void SerialSession::run()
         QElapsedTimer writeClock;
         writeClock.start();
         while (offset < bytes.size()) {
+            {
+                QMutexLocker lock(&m_mutex);
+                if (m_stop) return true; // the main loop ends the session
+            }
 #ifdef Q_OS_WIN
             DWORD written = 0;
             if (!WriteFile(handle, bytes.constData() + offset,
@@ -274,15 +297,21 @@ void SerialSession::run()
                 return false;
             }
             if (written == 0) {
-                if (error) *error = QStringLiteral("serial write returned zero bytes");
-                return false;
+                // Flow control is holding the line; WriteFile gave up after its timeout.
+                if (writeClock.elapsed() >= XmodemSender::TimeoutMs) {
+                    if (error) *error = QStringLiteral("serial write timed out");
+                    return false;
+                }
+                continue;
             }
             offset += static_cast<qsizetype>(written);
+            writeClock.restart();
 #else
             const ssize_t n = ::write(handle, bytes.constData() + offset,
                                       static_cast<size_t>(bytes.size() - offset));
             if (n > 0) {
                 offset += n;
+                writeClock.restart(); // time out on lack of progress, not on size
             } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
                 if (writeClock.elapsed() >= XmodemSender::TimeoutMs) {
                     if (error) *error = QStringLiteral("serial write timed out");

@@ -80,8 +80,10 @@ public:
 
     /** Immediately check the remote gist and pull newer data (async). */
     void pullNow();
-    /** Immediately push the current local data as a new revision (async). */
+    /** Upload the current local data, merging newer remote changes first (async). */
     void pushNow();
+    /** Note that local data changed; uploaded with the next successful sync. */
+    void markLocalChanged();
     /** Pull remote changes, then push the current local snapshot (async). */
     void syncNow();
 
@@ -118,11 +120,13 @@ private:
     void stopWorker();
     void push();
     void beginJoin(const QString& syncKeyText, const QString& token, bool restoring);
-    void reconcileFromRemote(const SyncPayload& remote, bool joining);
+    /** Returns false when the remote payload could not be stored locally. */
+    bool reconcileFromRemote(const SyncPayload& remote, bool joining);
     SyncPayload currentLocalPayload() const;
     QByteArray serializeWithFraming();
     void startPollTimer();
     void flushQueuedPush();
+    void setUnsynced(bool unsynced);
 
     QThread* m_thread = nullptr;
     SyncWorker* m_worker = nullptr;
@@ -144,7 +148,11 @@ private:
     QTimer* m_pollTimer = nullptr;
     int m_pollIntervalSec = 60;
     int m_lastKnownRev = 0;
-    bool m_connectedOnce = false;
+    QTimer* m_reconnectTimer = nullptr; // retries a failed startup reconnect
+    SyncPayload m_base;            // last snapshot known to be on both sides
+    SyncPayload m_inFlight;        // snapshot currently being uploaded
+    bool m_haveBase = false;
+    bool m_unsynced = false;       // local changes not confirmed in the gist
     bool m_paused = false;
     bool m_pushQueued = false;     // local change arrived while another op ran
     bool m_syncNowQueued = false;  // Sync now: pull, then push

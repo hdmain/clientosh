@@ -5,8 +5,6 @@
 #include <QByteArray>
 #include <QString>
 
-class QTcpSocket;
-
 /**
  * Telnet terminal session on a worker thread (RFC 854 + NAWS).
  * Public methods are safe from the GUI thread and never block on network I/O.
@@ -37,7 +35,7 @@ protected:
 
 private:
     bool stopRequested() const;
-    void abortTransport(QTcpSocket* socket);
+    void runAttempt();
 
     mutable QMutex m_mutex;
     QByteArray m_pendingWrite;
@@ -50,5 +48,6 @@ private:
     bool m_resizePending = false;
     bool m_stopRequested = false;
     bool m_restartRequested = false;
+    bool m_active = false; // the worker loop still accepts restart requests
     bool m_connected = false;
 };

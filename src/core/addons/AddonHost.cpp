@@ -17,19 +17,11 @@ AddonHost::AddonHost(AddonStore* store, AddonHostContext* context, QObject* pare
     , m_context(context)
 {
     if (m_store) {
-        connect(m_store, &AddonStore::installFinished, this,
-                [this](const QString&, bool ok, const QString&) {
-                    if (ok) {
-                        reloadInstalled();
-                    }
-                });
-        connect(m_store, &AddonStore::removeFinished, this,
-                [this](const QString& id, bool ok, const QString&) {
-                    if (ok) {
-                        unloadAddon(id);
-                        reloadInstalled();
-                    }
-                });
+        // Shut the addon down before its files disappear.
+        connect(m_store, &AddonStore::aboutToChangeFiles, this, &AddonHost::unloadAddon);
+        // Reload after failures too: whatever is still installed was deactivated above.
+        connect(m_store, &AddonStore::installFinished, this, &AddonHost::reloadInstalled);
+        connect(m_store, &AddonStore::removeFinished, this, &AddonHost::reloadInstalled);
     }
     // Defer first load so MainWindow finishes constructing before plugins activate UI.
     QTimer::singleShot(0, this, &AddonHost::reloadInstalled);

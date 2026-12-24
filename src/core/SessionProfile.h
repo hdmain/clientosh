@@ -426,9 +426,12 @@ inline QVector<SessionProfile> loadProfiles()
     // migrate any leftover plaintext QSettings profiles into the encrypted vault,
     // then wipe them so passwords never remain in INI/registry.
     if (oc == VaultManager::LoadOutcome::NotFound || oc == VaultManager::LoadOutcome::Corrupt) {
+        if (oc == VaultManager::LoadOutcome::Corrupt) {
+            VaultManager::backupUnreadableConnects();
+        }
         QVector<SessionProfile> legacy = profilesFromQSettings();
-        if (!legacy.isEmpty()) {
-            saveProfiles(legacy);
+        // The plaintext copy may be the only one: drop it only once it is safely stored.
+        if (legacy.isEmpty() || saveProfiles(legacy)) {
             wipeLegacyQSettingsProfiles();
         }
         return legacy;
@@ -436,6 +439,7 @@ inline QVector<SessionProfile> loadProfiles()
 
     const QJsonDocument doc = QJsonDocument::fromJson(plain);
     if (doc.isNull() || !doc.isObject()) {
+        VaultManager::backupUnreadableConnects();
         return {};
     }
     const QJsonArray arr = doc.object().value(QStringLiteral("profiles")).toArray();
@@ -502,11 +506,13 @@ inline QVector<SessionProfile> loadProfiles()
                     mergedSecrets = true;
                 }
             }
+            bool stored = true;
             if (mergedSecrets || generatedIds || migratedKeyPassphrases) {
-                saveProfiles(out);
-                generatedIds = false;
+                stored = saveProfiles(out);
             }
-            wipeLegacyQSettingsProfiles();
+            if (stored) {
+                wipeLegacyQSettingsProfiles();
+            }
         } else {
             // No legacy profiles, but scrub any stray plaintext secret keys.
             wipeLegacyQSettingsProfiles();

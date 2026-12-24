@@ -3,6 +3,7 @@
 #include "core/AppSettings.h"
 #include "core/NetworkProxyManager.h"
 #include "core/PrivateKeyLoader.h"
+#include "HostKeyVerifier.h"
 #include "core/SshPasswordAuth.h"
 
 #include <libssh/libssh.h>
@@ -12,6 +13,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 
 #include <fcntl.h>
 
@@ -39,7 +41,7 @@ constexpr int sftpReadFlags = O_RDONLY;
 
 QString normalizeRemotePath(QString path)
 {
-    path.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    // A backslash is an ordinary character in remote names; do not turn it into '/'.
     while (path.contains(QLatin1String("//"))) {
         path.replace(QLatin1String("//"), QLatin1String("/"));
     }
@@ -85,7 +87,7 @@ QString sftpErrorName(int code)
     }
 }
 
-QString fileErrorDetail(const QFile& file, const QString& path)
+QString fileErrorDetail(const QFileDevice& file, const QString& path)
 {
     const QFileDevice::FileError e = file.error();
     const QString s = file.errorString();
@@ -93,14 +95,6 @@ QString fileErrorDetail(const QFile& file, const QString& path)
         return QStringLiteral("%1 (err=%2)").arg(path).arg(int(e));
     }
     return QStringLiteral("%1 — %2 (err=%3)").arg(path, s).arg(int(e));
-}
-
-QString fileErrorDetailForPath(const QString& path, const QString& op)
-{
-    QFile f(path);
-    QFileDevice::FileError e = f.error();
-    Q_UNUSED(e)
-    return QStringLiteral("%1: %2").arg(op, path);
 }
 } // namespace
 
@@ -152,6 +146,12 @@ void SftpClient::setVerboseEnabled(bool enabled)
 void SftpClient::requestCancelTransfer()
 {
     m_cancelRequested.storeRelaxed(true);
+}
+
+void SftpClient::requestClose()
+{
+    m_closing.storeRelaxed(true);
+    requestCancelTransfer();
 }
 
 void SftpClient::cancelTransfer()
@@ -368,8 +368,7 @@ void SftpClient::connectHost(const SessionProfile& profile)
     long timeoutSec = 15;
     ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeoutSec);
     ssh_options_set(session, SSH_OPTIONS_KEY_EXCHANGE, kClassicKeyExchange);
-    int strict = 0;
-    ssh_options_set(session, SSH_OPTIONS_STRICTHOSTKEYCHECK, &strict);
+    HostKeyVerifier::prepare(session, profile.host, port);
     int logLevel = m_verbose ? SSH_LOG_PROTOCOL : SSH_LOG_NOLOG;
     ssh_options_set(session, SSH_OPTIONS_LOG_VERBOSITY, &logLevel);
 
@@ -385,7 +384,7 @@ void SftpClient::connectHost(const SessionProfile& profile)
         NetworkProxy::applyTunnelToSshSession(session, m_proxyTunnel);
     }
 
-    vlog(QStringLiteral("connectHost: ssh_connect timeout=%1s kex=classic strictHostKeyCheck=off logLevel=%2")
+    vlog(QStringLiteral("connectHost: ssh_connect timeout=%1s kex=classic logLevel=%2")
              .arg(timeoutSec)
              .arg(logLevel));
     if (ssh_connect(session) != SSH_OK) {
@@ -395,7 +394,17 @@ void SftpClient::connectHost(const SessionProfile& profile)
         emit errorOccurred(QStringLiteral("connect failed to %1:%2 — %3").arg(profile.host).arg(port).arg(err));
         return;
     }
-    vlog(QStringLiteral("connectHost: ssh_connect succeeded, authenticating"));
+    vlog(QStringLiteral("connectHost: ssh_connect succeeded, checking host key"));
+
+    QString keyError;
+    if (!HostKeyVerifier::instance()->verify(session, profile.host, port, &keyError,
+                                             [this]() { return m_closing.loadRelaxed(); })) {
+        vlog(QStringLiteral("connectHost: %1").arg(keyError));
+        cleanup();
+        emit errorOccurred(keyError);
+        return;
+    }
+    vlog(QStringLiteral("connectHost: host key accepted, authenticating"));
 
     QString authError;
     if (!authenticate(profile, &authError)) {
@@ -415,14 +424,11 @@ void SftpClient::connectHost(const SessionProfile& profile)
         return;
     }
     if (sftp_init(sftp) != SSH_OK) {
-        const QString detail = sftpErrorString();
-        // also try ssh error before freeing
         // sftpErrorString uses m_session/m_sftp; set m_sftp temporarily for richer error
         m_sftp = sftp;
         const QString err = sftpErrorString();
         m_sftp = nullptr;
         vlog(QStringLiteral("connectHost: sftp_init failed: %1").arg(err));
-        Q_UNUSED(detail)
         sftp_free(sftp);
         cleanup();
         emit errorOccurred(QStringLiteral("sftp init failed on %1: %2").arg(profile.host, err));
@@ -471,7 +477,8 @@ bool SftpClient::ensureConnected(QString* errorOut)
 
 QString SftpClient::resolvePath(const QString& path) const
 {
-    QString p = path.trimmed();
+    // Not trimmed: spaces at either end are valid in remote file names.
+    const QString p = path;
     if (p.isEmpty()) {
         return m_cwd.isEmpty() ? QStringLiteral("/") : m_cwd;
     }
@@ -526,6 +533,20 @@ void SftpClient::listDirectory(const QString& path)
     }
     sftp_closedir(dir);
 
+    // Follow links so linked folders can be opened. One round trip each, so give up
+    // on directories that consist mostly of links.
+    int linkBudget = 200;
+    for (SftpEntry& e : entries) {
+        if (!e.isLink || linkBudget-- <= 0) {
+            continue;
+        }
+        const QString linkPath = normalizeRemotePath(target + QLatin1Char('/') + e.name);
+        if (sftp_attributes st = sftp_stat(sftp, linkPath.toUtf8().constData())) {
+            e.linkToDir = (st->type == SSH_FILEXFER_TYPE_DIRECTORY);
+            sftp_attributes_free(st);
+        }
+    }
+
     std::sort(entries.begin(), entries.end(), [](const SftpEntry& a, const SftpEntry& b) {
         if (a.isDir != b.isDir) {
             return a.isDir && !b.isDir;
@@ -564,8 +585,11 @@ void SftpClient::downloadFile(const QString& remotePath, const QString& localPat
     }
     vlog(QStringLiteral("downloadFile: sftp_open ok remote='%1'").arg(remote));
 
-    QFile out(localPath);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    // Written next to the target and swapped in at the end, so a cancelled or broken
+    // download never damages a file that already exists.
+    QSaveFile out(localPath);
+    out.setDirectWriteFallback(true); // folder not writable, but the file itself is
+    if (!out.open(QIODevice::WriteOnly)) {
         const QString detail = fileErrorDetail(out, localPath);
         vlog(QStringLiteral("downloadFile: cannot open local for write: %1").arg(detail));
         sftp_close(file);
@@ -588,8 +612,7 @@ void SftpClient::downloadFile(const QString& remotePath, const QString& localPat
     while (true) {
         if (isCancelled()) {
             sftp_close(file);
-            out.close();
-            QFile::remove(localPath);
+            out.cancelWriting();
             vlog(QStringLiteral("downloadFile: cancelled remote='%1' after %2/%3 bytes").arg(remote).arg(done).arg(total));
             emit transferFinished(false, QStringLiteral("cancelled %1 (%2 bytes)").arg(remote).arg(done));
             emit statusChanged(QStringLiteral("download cancelled"));
@@ -600,7 +623,7 @@ void SftpClient::downloadFile(const QString& remotePath, const QString& localPat
             const QString detail = sftpErrorString();
             vlog(QStringLiteral("downloadFile: sftp_read failed after %1 bytes err=%2").arg(done).arg(detail));
             sftp_close(file);
-            out.close();
+            out.cancelWriting();
             emit transferFinished(false,
                                   QStringLiteral("read failed for '%1' at %2/%3 bytes: %4")
                                       .arg(remote)
@@ -616,7 +639,7 @@ void SftpClient::downloadFile(const QString& remotePath, const QString& localPat
             const QString detail = fileErrorDetail(out, localPath);
             vlog(QStringLiteral("downloadFile: local write failed: %1").arg(detail));
             sftp_close(file);
-            out.close();
+            out.cancelWriting();
             emit transferFinished(false,
                                   QStringLiteral("local write failed for '%1': %2").arg(localPath, out.errorString()));
             return;
@@ -629,7 +652,13 @@ void SftpClient::downloadFile(const QString& remotePath, const QString& localPat
     if (closeRc != SSH_OK) {
         vlog(QStringLiteral("downloadFile: sftp_close returned %1 err=%2").arg(closeRc).arg(sftpErrorString()));
     }
-    out.close();
+    if (!out.commit()) {
+        const QString detail = fileErrorDetail(out, localPath);
+        vlog(QStringLiteral("downloadFile: cannot finish local file: %1").arg(detail));
+        emit transferFinished(false,
+                              QStringLiteral("local write failed for '%1': %2").arg(localPath, out.errorString()));
+        return;
+    }
     vlog(QStringLiteral("downloadFile: done remote='%1' local='%2' bytes=%3").arg(remote, localPath).arg(done));
     emit transferFinished(true, QStringLiteral("downloaded %1 (%2 bytes)").arg(QFileInfo(localPath).fileName()).arg(done));
     emit statusChanged(QStringLiteral("download complete"));
@@ -807,6 +836,12 @@ bool SftpClient::uploadPathRec(const QString& localPath, const QString& remoteDi
         const QStringList entries = dir.entryList(QDir::NoDotAndDotDot | QDir::AllEntries);
         vlog(QStringLiteral("uploadPathRec: dir '%1' has %2 entries -> remote '%3'").arg(localPath).arg(entries.size()).arg(remote));
         for (const QString& entry : entries) {
+            // A link to a folder may point back up the tree and never end.
+            const QFileInfo child(dir.filePath(entry));
+            if (child.isSymbolicLink() && child.isDir()) {
+                vlog(QStringLiteral("uploadPathRec: skipping folder link '%1'").arg(child.filePath()));
+                continue;
+            }
             if (isCancelled()) {
                 vlog(QStringLiteral("uploadPathRec: dir upload cancelled after '%1'").arg(remote));
                 emit transferFinished(false, QStringLiteral("cancelled %1").arg(remote));

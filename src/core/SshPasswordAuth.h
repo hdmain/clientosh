@@ -23,7 +23,8 @@ inline bool sshTryKbdintPassword(ssh_session session,
     const QByteArray passUtf8 = password.toUtf8();
     const QByteArray userUtf8 = username.toUtf8();
 
-    for (;;) {
+    constexpr int kMaxRounds = 10; // a server could otherwise keep prompting forever
+    for (int round = 0; round < kMaxRounds; ++round) {
         const int rc = ssh_userauth_kbdint(session, nullptr, nullptr);
         if (rc == SSH_AUTH_SUCCESS) {
             return true;
@@ -35,14 +36,9 @@ inline bool sshTryKbdintPassword(ssh_session session,
             return false;
         }
 
-        const unsigned int nprompts = static_cast<unsigned int>(ssh_userauth_kbdint_getnprompts(session));
-        if (nprompts == 0) {
-            if (errorOut) {
-                *errorOut = QStringLiteral("keyboard-interactive auth returned no prompts");
-            }
-            return false;
-        }
-
+        // Zero prompts is a valid informational round (RFC 4256): just continue.
+        const int promptCount = ssh_userauth_kbdint_getnprompts(session);
+        const unsigned int nprompts = promptCount > 0 ? static_cast<unsigned int>(promptCount) : 0;
         for (unsigned int i = 0; i < nprompts; ++i) {
             char echo = 0;
             ssh_userauth_kbdint_getprompt(session, i, &echo);
@@ -60,6 +56,10 @@ inline bool sshTryKbdintPassword(ssh_session session,
             }
         }
     }
+    if (errorOut) {
+        *errorOut = QStringLiteral("too many keyboard-interactive prompts");
+    }
+    return false;
 }
 
 /**

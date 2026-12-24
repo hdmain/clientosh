@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QStandardPaths>
 
 #if defined(Q_OS_LINUX)
@@ -191,9 +192,20 @@ bool KeyringAdapter::store(const QString& key, const QByteArray& data)
 {
     const QString full = fullNameOf(key);
     if (storeNative(full, data)) {
-        return true;
+        // Some backends mangle binary data (e.g. stop at a NUL byte) and still report
+        // success, so trust only what can be read back.
+        QByteArray check;
+        if (retrieveNative(full, check) && check == data) {
+            check.fill('\0');
+            return true;
+        }
     }
-    return storeFallback(full, data);
+    if (!storeFallback(full, data)) {
+        return false;
+    }
+    // retrieve() prefers the native entry; an outdated one would hide the new value.
+    removeNative(full);
+    return true;
 }
 
 bool KeyringAdapter::retrieve(const QString& key, QByteArray& out)
@@ -325,18 +337,18 @@ bool KeyringAdapter::storeFallback(const QString& fullName, const QByteArray& da
 
     const QString fileName = dir + QLatin1Char('/') + QString(QCryptographicHash::hash(
         fullName.toUtf8(), QCryptographicHash::Sha256).toHex());
-    const QString tmpName = fileName + QStringLiteral(".tmp");
-
-    QFile tmp(tmpName);
-    if (!tmp.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile out(fileName);
+    if (!out.open(QIODevice::WriteOnly)) {
         return false;
     }
-    tmp.write(encrypted);
-    tmp.flush();
-    tmp.close();
-
-    QFile::remove(fileName);
-    return QFile::rename(tmpName, fileName);
+#ifndef Q_OS_WIN
+    out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+#endif
+    if (out.write(encrypted) != encrypted.size()) {
+        out.cancelWriting();
+        return false;
+    }
+    return out.commit();
 }
 
 bool KeyringAdapter::retrieveFallback(const QString& fullName, QByteArray& out)

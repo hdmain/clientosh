@@ -60,6 +60,8 @@ public:
     /** Encrypt and atomically write `plain` to connects.json. */
     bool saveConnectsJson(const QByteArray& plain);
     bool connectsExists() const;
+    /** Keep a copy of a connects.json that cannot be decrypted before it is replaced. */
+    static bool backupUnreadableConnects();
 
     // ---- dbvault (keyring-protected secrets) --------------------------------
     /**
@@ -71,6 +73,8 @@ public:
     bool retrieveSecret(const QString& profileId, const QString& field, QByteArray& secretOut);
     /** Remove a per-profile secret; best-effort. */
     bool removeSecret(const QString& profileId, const QString& field);
+    /** Forget every secret of a deleted profile. */
+    bool removeProfileSecrets(const QString& profileId);
 
     // ---- stored keys (reusable keyring entries, independent of profiles) -----
     /**
@@ -106,7 +110,5 @@ private:
 
     QByteArray m_masterKey; // 32-byte dbvault master key (from keyring/fallback)
     QJsonObject m_dbvault;  // decoded secret map from dbvault
-    bool m_dbLoaded = false;
-    bool m_dbDirty = false;
     bool m_usingNative = false;
 };

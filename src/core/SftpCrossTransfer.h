@@ -57,4 +57,5 @@ private:
 
     QAtomicInteger<bool> m_cancelled = false;
     bool m_verbose = false;
+    int m_skipped = 0; // entries of the current transfer that cannot be copied
 };

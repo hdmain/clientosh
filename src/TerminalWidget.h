@@ -191,6 +191,7 @@ private:
     bool m_cursorVisible = true;
     bool m_originMode = false;
     bool m_autoWrap = true;
+    bool m_insertMode = false; // IRM
     bool m_pendingWrap = false;
     bool m_altScreen = false;
     bool m_appCursorKeys = false; // DECCKM
@@ -254,6 +255,7 @@ private:
     QPoint m_lastClickCell;
 
     QPixmap m_bgImagePixmap; // Cached blurred background image.
+    QString m_bgImagePath;
     int m_bgBlurRadius = 0;
     qreal m_bgOpacity = 0.5;
 

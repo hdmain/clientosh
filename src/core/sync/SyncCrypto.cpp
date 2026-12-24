@@ -10,11 +10,11 @@ SyncKey SyncCrypto::generateSyncKey()
     SyncKey k;
     k.syncUuid.resize(16);
     for (int i = 0; i < 16; ++i) {
-        k.syncUuid[i] = char(QRandomGenerator::global()->bounded(256));
+        k.syncUuid[i] = char(QRandomGenerator::system()->bounded(256));
     }
     k.dataKey.resize(CryptoEngine::kKeyBytes);
     for (int i = 0; i < CryptoEngine::kKeyBytes; ++i) {
-        k.dataKey[i] = char(QRandomGenerator::global()->bounded(256));
+        k.dataKey[i] = char(QRandomGenerator::system()->bounded(256));
     }
 
     // The actual gist id is assigned by GitHub once the gist is created; the

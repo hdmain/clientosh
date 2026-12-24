@@ -16,6 +16,17 @@ const char* kGistDesc = "sync/gistDescription";
 const char* kPollInterval = "sync/pollIntervalSec";
 const char* kLastRev = "sync/lastKnownRev";
 const char* kDeviceId = "sync/deviceId";
+const char* kUnsynced = "sync/unsyncedChanges";
+
+/** Keyring entry holding the portable sync key (data key + GitHub token). */
+QString syncKeyEntry()
+{
+    return QStringLiteral("sync.key");
+}
+
+// The keyring can be slow (a helper process on Linux), and the UI asks often.
+bool s_keyLoaded = false;
+QString s_keyText;
 
 inline QString tokenKeyName(const QString& uuidHex)
 {
@@ -40,13 +51,61 @@ void setEnabled(bool on)
 
 QString syncKeyText()
 {
-    return QSettings().value(QLatin1String(kSyncKey), QString()).toString();
+    if (s_keyLoaded) {
+        return s_keyText;
+    }
+    // Older versions kept the key, including the GitHub token, in the plain INI.
+    const QString legacy = QSettings().value(QLatin1String(kSyncKey), QString()).toString();
+    if (!legacy.isEmpty()) {
+        setSyncKeyText(legacy);
+        return s_keyText;
+    }
+    QByteArray data;
+    if (KeyringAdapter::retrieve(syncKeyEntry(), data)) {
+        s_keyText = QString::fromUtf8(data);
+        data.fill('\0');
+    }
+    s_keyLoaded = true;
+    return s_keyText;
 }
 
 void setSyncKeyText(const QString& text)
 {
+    if (s_keyLoaded && s_keyText == text) {
+        return;
+    }
+    s_keyText = text;
+    s_keyLoaded = true;
+
+    bool secured = false;
+    if (text.isEmpty()) {
+        KeyringAdapter::remove(syncKeyEntry());
+        secured = true;
+    } else {
+        QByteArray check;
+        const QByteArray utf8 = text.toUtf8();
+        secured = KeyringAdapter::store(syncKeyEntry(), utf8)
+            && KeyringAdapter::retrieve(syncKeyEntry(), check) && check == utf8;
+    }
     QSettings s;
-    s.setValue(QLatin1String(kSyncKey), text);
+    if (secured) {
+        s.remove(QLatin1String(kSyncKey));
+    } else {
+        // Losing the key would make the synchronized data unreadable.
+        s.setValue(QLatin1String(kSyncKey), text);
+    }
+    s.sync();
+}
+
+bool hasUnsyncedChanges()
+{
+    return QSettings().value(QLatin1String(kUnsynced), false).toBool();
+}
+
+void setHasUnsyncedChanges(bool unsynced)
+{
+    QSettings s;
+    s.setValue(QLatin1String(kUnsynced), unsynced);
     s.sync();
 }
 

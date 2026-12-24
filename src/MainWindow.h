@@ -14,6 +14,7 @@ class QShowEvent;
 class QProgressDialog;
 class SessionManager;
 class DashboardPage;
+class HostKeyPrompter;
 class SessionWorkspace;
 class TerminalWidget;
 class TopNavBar;
@@ -27,6 +28,7 @@ class MainWindow : public QMainWindow
 
 public:
     explicit MainWindow(QWidget* parent = nullptr);
+    ~MainWindow() override;
     /** Open an ad-hoc session, e.g. one supplied on the command line. */
     void openSession(const SessionProfile& profile);
 
@@ -81,6 +83,7 @@ private:
     AddonHostContext m_addonContext;
     AiAgentBridge* m_aiBridge = nullptr;
     QWidget* m_aiPanel = nullptr;
+    HostKeyPrompter* m_hostKeyPrompter = nullptr;
     QHash<QString, SftpWindow*> m_sftpPanes;
     QHash<QString, QProgressDialog*> m_xmodemProgressDialogs;
     QString m_pendingSftpSessionId;

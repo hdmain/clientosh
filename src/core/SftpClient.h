@@ -14,6 +14,7 @@ struct SftpEntry {
     quint64 size = 0;
     bool isDir = false;
     bool isLink = false;
+    bool linkToDir = false; // symlink whose target is a directory
     QString longName; // permissions-ish display
 };
 
@@ -41,6 +42,8 @@ public slots:
     void setVerboseEnabled(bool enabled);
     /** Thread-safe — may be called from the UI thread during an active transfer. */
     void requestCancelTransfer();
+    /** The owner is going away: also stop waiting for a host key answer. Thread-safe. */
+    void requestClose();
     void cancelTransfer();
 
 signals:
@@ -73,4 +76,5 @@ private:
     bool m_connected = false;
     bool m_verbose = false;
     QAtomicInteger<bool> m_cancelRequested = false;
+    QAtomicInteger<bool> m_closing = false;
 };

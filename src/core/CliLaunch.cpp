@@ -7,6 +7,8 @@
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QSettings>
 #include <QUuid>
 
@@ -66,15 +68,22 @@ ParsedTarget parseTarget(const QString& raw)
         return out;
     }
 
-    const int colon = hostPort.lastIndexOf(QLatin1Char(':'));
-    if (colon > 0) {
+    // More than one colon without brackets is a bare IPv6 address, not host:port.
+    if (hostPort.count(QLatin1Char(':')) == 1) {
+        const int colon = hostPort.indexOf(QLatin1Char(':'));
         bool ok = false;
         const int p = hostPort.mid(colon + 1).toInt(&ok);
-        if (ok && p >= 1 && p <= 65535) {
-            out.host = hostPort.left(colon);
-            out.port = p;
+        if (colon == 0) {
+            out.error = QStringLiteral("target host is empty");
             return out;
         }
+        if (!ok || p < 1 || p > 65535) {
+            out.error = QStringLiteral("invalid port in '%1'").arg(raw);
+            return out;
+        }
+        out.host = hostPort.left(colon);
+        out.port = p;
+        return out;
     }
 
     out.host = hostPort;
@@ -319,7 +328,17 @@ Request parse(const QCommandLineParser& parser)
         profile.authMethod = AuthMethod::Password;
     }
     if (parser.isSet(QStringLiteral("identity"))) {
-        profile.privateKeyPath = parser.value(QStringLiteral("identity")).trimmed();
+        // The request may be handed to an instance running in another directory.
+        QString identity = parser.value(QStringLiteral("identity")).trimmed();
+        if (identity == QLatin1String("~") || identity.startsWith(QLatin1String("~/"))
+            || identity.startsWith(QLatin1String("~\\"))) {
+            identity = QDir::homePath() + identity.mid(1);
+        }
+        if (identity.isEmpty()) {
+            req.error = QStringLiteral("--identity needs a file path");
+            return req;
+        }
+        profile.privateKeyPath = QFileInfo(identity).absoluteFilePath();
         profile.authMethod = AuthMethod::KeyFile;
     }
     if (parser.isSet(QStringLiteral("keyring"))) {

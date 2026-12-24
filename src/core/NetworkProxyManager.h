@@ -4,6 +4,7 @@
 #include <QString>
 #include <QTcpSocket>
 
+#include <functional>
 #include <memory>
 
 struct ssh_session_struct;
@@ -22,10 +23,14 @@ void applyApplicationProxy();
 QNetworkProxy networkProxyFromSettings();
 
 /** Open a TCP connection to host:port through the configured proxy (or direct when off). */
-bool openSshTunnel(const QString& host, int port, SshProxyTunnel* tunnelOut, QString* errorOut);
+bool openSshTunnel(const QString& host, int port, SshProxyTunnel* tunnelOut, QString* errorOut,
+                   const std::function<bool()>& cancelled = {});
 
-/** Attach a tunnel socket to a session before ssh_connect(). */
-void applyTunnelToSshSession(ssh_session session, const SshProxyTunnel& tunnel);
+/**
+ * Hand the tunnel over to a session. Call right before ssh_connect(): from then on
+ * libssh owns the connection, and `tunnel` is empty.
+ */
+void applyTunnelToSshSession(ssh_session session, SshProxyTunnel& tunnel);
 
 /** Human-readable libssh connect error (never empty). */
 QString sshConnectErrorMessage(ssh_session session);

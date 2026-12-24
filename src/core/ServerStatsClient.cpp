@@ -1,6 +1,7 @@
 #include "ServerStatsClient.h"
 #include "AppSettings.h"
 #include "NetworkProxyManager.h"
+#include "HostKeyVerifier.h"
 #include "PrivateKeyLoader.h"
 #include "SshPasswordAuth.h"
 
@@ -117,6 +118,29 @@ bool ServerStatsClient::authenticate(const SessionProfile& profile, QString* err
 void ServerStatsClient::start(const SessionProfile& profile)
 {
     stop();
+    m_profile = profile;
+    m_reconnectsLeft = 0; // a probe that never worked is not retried
+    openSession();
+}
+
+void ServerStatsClient::scheduleReconnect()
+{
+    if (m_reconnectsLeft <= 0) {
+        return;
+    }
+    --m_reconnectsLeft;
+    m_timer = new QTimer(this);
+    m_timer->setSingleShot(true);
+    connect(m_timer, &QTimer::timeout, this, [this]() {
+        cleanup();
+        openSession();
+    });
+    m_timer->start(30000);
+}
+
+void ServerStatsClient::openSession()
+{
+    const SessionProfile& profile = m_profile;
 
     ssh_session session = ssh_new();
     if (!session) {
@@ -134,14 +158,14 @@ void ServerStatsClient::start(const SessionProfile& profile)
     long timeoutSec = 15;
     ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeoutSec);
     ssh_options_set(session, SSH_OPTIONS_KEY_EXCHANGE, kClassicKeyExchange);
-    int strict = 0;
-    ssh_options_set(session, SSH_OPTIONS_STRICTHOSTKEYCHECK, &strict);
+    HostKeyVerifier::prepare(session, profile.host, port);
 
     m_proxyTunnel = {};
     QString tunnelError;
     if (!NetworkProxy::openSshTunnel(profile.host, port, &m_proxyTunnel, &tunnelError)) {
         cleanup();
         emit failed(tunnelError);
+        scheduleReconnect();
         return;
     }
     if (m_proxyTunnel.socket) {
@@ -152,11 +176,20 @@ void ServerStatsClient::start(const SessionProfile& profile)
         const QString err = NetworkProxy::sshConnectErrorMessage(session);
         cleanup();
         emit failed(QStringLiteral("stats connect failed: %1").arg(err));
+        scheduleReconnect();
+        return;
+    }
+
+    QString keyError;
+    if (!HostKeyVerifier::instance()->verify(session, profile.host, port, &keyError)) {
+        cleanup();
+        emit failed(keyError);
         return;
     }
 
     QString authError;
     if (!authenticate(profile, &authError)) {
+        // Never repeat a rejected login; that can lock the account.
         cleanup();
         emit failed(authError);
         return;
@@ -252,9 +285,13 @@ void ServerStatsClient::poll()
 
     const QByteArray raw = execCommand(kStatsCommand, &err);
     if (raw.isEmpty() && !err.isEmpty()) {
+        // The connection is gone. Stop polling the dead session and try a new one.
+        cleanup();
         emit failed(err);
+        scheduleReconnect();
         return;
     }
+    m_reconnectsLeft = 5;
 
     ServerStats stats;
     const QString text = QString::fromUtf8(raw);

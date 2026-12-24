@@ -15,12 +15,49 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QCoreApplication>
+#include <QRegularExpression>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QUrl>
+#include <QUuid>
+
+#include <utility>
 
 namespace {
 
 const char* kUserAgent = "clientosh-addons/1.0";
+const QLatin1String kTrashPrefix(".trash-");
+
+/**
+ * Delete an addon folder. Qt keeps plugin libraries mapped until the process exits, and
+ * Windows refuses to delete a mapped file but allows renaming it. Such files are moved
+ * aside and deleted on a later start.
+ */
+bool discardAddonFiles(const QString& dir)
+{
+    bool ok = true;
+    const QFileInfoList files =
+        QDir(dir).entryInfoList(QDir::Files | QDir::Hidden | QDir::System);
+    for (const QFileInfo& file : files) {
+        if (QFile::remove(file.absoluteFilePath())) {
+            continue;
+        }
+        const QString trash = AddonStore::addonsRoot() + QLatin1Char('/') + kTrashPrefix
+            + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        ok = QFile::rename(file.absoluteFilePath(), trash) && ok;
+    }
+    return ok && QDir(dir).removeRecursively();
+}
+
+void purgeTrash()
+{
+    QDir root(AddonStore::addonsRoot());
+    const QStringList leftovers =
+        root.entryList({kTrashPrefix + QLatin1Char('*')}, QDir::Files | QDir::Hidden);
+    for (const QString& name : leftovers) {
+        root.remove(name); // fails while another running instance still uses it
+    }
+}
 
 } // namespace
 
@@ -29,6 +66,7 @@ AddonStore::AddonStore(QObject* parent)
     , m_nam(new QNetworkAccessManager(this))
 {
     QDir().mkpath(addonsRoot());
+    purgeTrash();
 }
 
 QString AddonStore::addonsRoot()
@@ -40,6 +78,13 @@ QString AddonStore::addonsRoot()
 QString AddonStore::addonDir(const QString& addonId)
 {
     return addonsRoot() + QLatin1Char('/') + addonId;
+}
+
+bool AddonStore::isValidId(const QString& addonId)
+{
+    static const QRegularExpression pattern(
+        QStringLiteral("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\z"));
+    return pattern.match(addonId).hasMatch() && !addonId.endsWith(QLatin1Char('.'));
 }
 
 QString AddonStore::bundledAddonsRoot()
@@ -115,7 +160,7 @@ bool AddonStore::readInstallRecord(const QString& addonId, AddonInstallRecord* o
         return false;
     }
     const QJsonObject o = doc.object();
-    out->id = o.value(QStringLiteral("id")).toString(addonId);
+    out->id = addonId; // the folder is authoritative; removal deletes exactly that folder
     out->name = o.value(QStringLiteral("name")).toString();
     out->version = o.value(QStringLiteral("version")).toString();
     out->author = o.value(QStringLiteral("author")).toString();
@@ -149,15 +194,17 @@ bool AddonStore::writeInstallRecord(const AddonInstallRecord& rec, QString* erro
         }
         return false;
     }
-    QFile f(dir + QStringLiteral("/manifest.json"));
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errorOut) {
-            *errorOut = QStringLiteral("Could not write addon manifest.");
+    QSaveFile f(dir + QStringLiteral("/manifest.json"));
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
+        if (f.commit()) {
+            return true;
         }
-        return false;
     }
-    f.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
-    return true;
+    if (errorOut) {
+        *errorOut = QStringLiteral("Could not write addon manifest.");
+    }
+    return false;
 }
 
 bool AddonStore::parseCatalog(const QByteArray& json, AddonCatalog* out, QString* errorOut)
@@ -187,7 +234,7 @@ bool AddonStore::parseCatalog(const QByteArray& json, AddonCatalog* out, QString
         e.version = o.value(QStringLiteral("version")).toString().trimmed();
         e.author = o.value(QStringLiteral("author")).toString().trimmed();
         e.homepage = o.value(QStringLiteral("homepage")).toString().trimmed();
-        if (e.id.isEmpty() || e.name.isEmpty()) {
+        if (!isValidId(e.id) || e.name.isEmpty()) {
             continue;
         }
         const QJsonArray arts = o.value(QStringLiteral("artifacts")).toArray();
@@ -241,13 +288,37 @@ void AddonStore::mergeBundledCatalog()
         return;
     }
 
+    // index.json is generated at build time and holds the build machine's path. Point it
+    // at the copy next to this catalog, and drop packages that are missing or altered so
+    // they do not hide a working entry from the remote catalog.
+    for (AddonCatalogEntry& e : bundled.addons) {
+        for (int i = int(e.artifacts.size()) - 1; i >= 0; --i) {
+            AddonArtifact& art = e.artifacts[i];
+            const QUrl url(art.url);
+            if (!url.isLocalFile()) {
+                continue;
+            }
+            const QString local = bundledAddonsRoot() + QLatin1Char('/') + e.id + QLatin1Char('/')
+                + guessPluginFileName(url);
+            QFile package(local);
+            if (package.open(QIODevice::ReadOnly) && sha256Hex(package.readAll()) == art.sha256) {
+                art.url = QUrl::fromLocalFile(local).toString();
+            } else {
+                e.artifacts.removeAt(i);
+            }
+        }
+    }
+
     // Bundled entries win on id collision so the first-party AI agent always shows up.
     QHash<QString, int> byId;
     for (int i = 0; i < m_catalog.addons.size(); ++i) {
         byId.insert(m_catalog.addons.at(i).id, i);
     }
-    for (const AddonCatalogEntry& e : bundled.addons) {
+    for (const AddonCatalogEntry& e : std::as_const(bundled.addons)) {
         if (byId.contains(e.id)) {
+            if (e.artifacts.isEmpty()) {
+                continue;
+            }
             m_catalog.addons[byId.value(e.id)] = e;
         } else {
             m_catalog.addons.push_back(e);
@@ -349,8 +420,12 @@ void AddonStore::finishInstallFromBytes(const AddonCatalogEntry& entry, const Ad
     }
 
     const QString dir = addonDir(entry.id);
-    if (QDir(dir).exists()) {
-        QDir(dir).removeRecursively();
+    emit aboutToChangeFiles(entry.id);
+    if (QDir(dir).exists() && !discardAddonFiles(dir)) {
+        m_busy = false;
+        emit installFinished(entry.id, false,
+                             QStringLiteral("Could not replace the installed addon files."));
+        return;
     }
     if (!QDir().mkpath(dir)) {
         m_busy = false;
@@ -359,15 +434,25 @@ void AddonStore::finishInstallFromBytes(const AddonCatalogEntry& entry, const Ad
         return;
     }
 
-    const QString fileName = guessPluginFileName(QUrl(art.url));
+    // The hash makes every build a distinct path. Qt caches libraries by path, so an
+    // update under the old name would keep running the old code until a restart.
+    const QFileInfo original(guessPluginFileName(QUrl(art.url)));
+    const QString fileName = original.completeBaseName() + QLatin1Char('-') + gotHash.left(12)
+        + QLatin1Char('.') + original.suffix();
     QFile plugin(dir + QLatin1Char('/') + fileName);
     if (!plugin.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         m_busy = false;
         emit installFinished(entry.id, false, QStringLiteral("Could not write plugin file."));
         return;
     }
-    plugin.write(body);
+    const bool written = plugin.write(body) == body.size() && plugin.flush();
     plugin.close();
+    if (!written) {
+        m_busy = false;
+        QDir(dir).removeRecursively();
+        emit installFinished(entry.id, false, QStringLiteral("Could not write plugin file."));
+        return;
+    }
 
     AddonInstallRecord rec;
     rec.id = entry.id;
@@ -494,7 +579,7 @@ void AddonStore::removeAddon(const QString& addonId)
         emit errorOccurred(QStringLiteral("Wait for the current addon operation to finish."));
         return;
     }
-    if (addonId.trimmed().isEmpty()) {
+    if (!isValidId(addonId)) {
         return;
     }
     const QString dir = addonDir(addonId);
@@ -502,7 +587,8 @@ void AddonStore::removeAddon(const QString& addonId)
         emit removeFinished(addonId, true, QString());
         return;
     }
-    if (!QDir(dir).removeRecursively()) {
+    emit aboutToChangeFiles(addonId);
+    if (!discardAddonFiles(dir)) {
         emit removeFinished(addonId, false, QStringLiteral("Could not delete addon files."));
         return;
     }

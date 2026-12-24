@@ -44,6 +44,10 @@ private:
     void appendTranscriptBlock(const QString& markdownBlock);
     void setOrUpdateLiveBlock(int* index, const QString& markdownBlock);
     void clearLiveStreamBlocks();
+    /** Drop the "Thinking …" placeholder that never received any text. */
+    void dropEmptyThinkBlock();
+    /** Identifies the session commands would currently be typed into. */
+    QString currentTarget() const;
     void setPhase(Phase phase, const QString& detail = QString());
     void submitPrompt();
     void requestModelTurn();
@@ -104,6 +108,7 @@ private:
     int m_contextTokens = 0;
     QString m_preRunSnapshot;
     QString m_runningCommand;
+    QString m_goalTarget; // session the current goal was submitted for
 
     bool m_streamActive = false;
     bool m_streamDisplayed = false; // live UI already showed think/body

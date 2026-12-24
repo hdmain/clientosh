@@ -25,6 +25,8 @@ public:
     QString sessionId() const { return m_ref.sessionId; }
     void setActive(bool active);
     void releaseMotionResources();
+    /** True while a chip is being dragged (QDrag::exec is running). */
+    static bool dragActive() { return s_dragActive; }
 
     qreal hover() const { return m_hover; }
     void setHover(qreal value);
@@ -62,6 +64,7 @@ private:
     QToolButton* m_closeBtn = nullptr;
     QPoint m_dragStart;
     bool m_pressing = false;
+    static bool s_dragActive;
     bool m_active = false;
     qreal m_hover = 0.0;
     qreal m_activeAmt = 0.0;

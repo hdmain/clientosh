@@ -508,6 +508,12 @@ void TopNavBar::refresh()
 
 void TopNavBar::rebuildTabs()
 {
+    if (SessionChip::dragActive()) {
+        m_rebuildPending = true;
+        return;
+    }
+    m_rebuildPending = false;
+
     while (QLayoutItem* item = m_tabsLay->takeAt(0)) {
         if (item->widget()) {
             item->widget()->deleteLater();
@@ -543,6 +549,11 @@ void TopNavBar::rebuildTabs()
         connect(chip, &SessionChip::contextMenuRequested,
                 this, &TopNavBar::showPanelContextMenu);
         connect(chip, &SessionChip::dragFinished, m_workspace, &SessionWorkspace::flushPendingDock);
+        connect(chip, &SessionChip::dragFinished, this, [this]() {
+            if (m_rebuildPending) {
+                rebuildTabs();
+            }
+        });
         connect(chip, &SessionChip::reorderRequested, this,
                 [this](const PanelRef& from, const PanelRef& before) {
                     if (from.kind == PanelKind::Terminal && before.kind == PanelKind::Terminal) {

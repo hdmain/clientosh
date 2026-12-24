@@ -26,6 +26,8 @@
 
 #include <QtMath>
 
+#include <utility>
+
 namespace {
 constexpr int kProfileIdRole = Qt::UserRole;
 constexpr int kHostRole = Qt::UserRole + 1;
@@ -484,11 +486,11 @@ void MultiExecPage::layoutPanes()
     }
 
     // Drop stale stretch from previous denser layouts.
-    for (int c = 0; c < 16; ++c) {
+    for (int c = 0; c < m_grid->columnCount(); ++c) {
         m_grid->setColumnStretch(c, 0);
         m_grid->setColumnMinimumWidth(c, 0);
     }
-    for (int r = 0; r < 16; ++r) {
+    for (int r = 0; r < m_grid->rowCount(); ++r) {
         m_grid->setRowStretch(r, 0);
         m_grid->setRowMinimumHeight(r, 0);
     }
@@ -626,24 +628,38 @@ void MultiExecPage::startBroadcast()
     QApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
     QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 
-    for (Pane& pane : m_panes) {
-        if (!pane.term) {
-            continue;
-        }
+    // processEvents() can deliver a failure of an already started session, which
+    // removes its pane - so walk a snapshot of the ids, not m_panes itself.
+    QStringList sessionIds;
+    for (const Pane& pane : std::as_const(m_panes)) {
+        sessionIds.push_back(pane.sessionId);
+    }
+    for (const QString& sessionId : std::as_const(sessionIds)) {
         for (int i = 0; i < 3; ++i) {
-            pane.term->syncPtySize(true);
-            if (pane.term->width() >= 80 && pane.term->height() >= 40) {
+            TerminalWidget* term = terminalForSession(sessionId);
+            if (!term) {
+                break;
+            }
+            term->syncPtySize(true);
+            if (term->width() >= 80 && term->height() >= 40) {
                 break;
             }
             QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         }
+        TerminalWidget* term = terminalForSession(sessionId);
+        if (!term) {
+            continue;
+        }
         int cols = 80;
         int rows = 24;
-        pane.term->estimatePtySize(&cols, &rows);
-        pane.term->syncPtySize(true);
-        pane.term->clearTerminal();
-        pane.term->appendOutput(QByteArray("connecting..."));
-        m_sessions->connectSession(pane.sessionId, cols, rows);
+        term->estimatePtySize(&cols, &rows);
+        term->syncPtySize(true);
+        term->clearTerminal();
+        term->appendOutput(QByteArray("connecting..."));
+        m_sessions->connectSession(sessionId, cols, rows);
+    }
+    if (m_panes.isEmpty()) {
+        return; // every session failed meanwhile; stopBroadcast() already ran
     }
 
     m_sessionStatus->setText(QStringLiteral("%1 host%2 · type in the prompt to broadcast")
@@ -723,7 +739,13 @@ QByteArray MultiExecPage::encodeBroadcastKey(QKeyEvent* event) const
         return QByteArray("\x1b[F");
     }
 
-    if (mods & Qt::ControlModifier) {
+#ifdef Q_OS_MACOS
+    const bool ctrl = mods & Qt::MetaModifier; // the physical Control key
+#else
+    const bool ctrl = mods & Qt::ControlModifier;
+#endif
+    // Ctrl+Alt is AltGr (ą, ę, @ …): that is text, not a control code.
+    if (ctrl && !(mods & Qt::AltModifier)) {
         if (key >= Qt::Key_A && key <= Qt::Key_Z) {
             const char ctrl = char(key - Qt::Key_A + 1);
             return QByteArray(1, ctrl);
@@ -738,6 +760,9 @@ QByteArray MultiExecPage::encodeBroadcastKey(QKeyEvent* event) const
         return {};
     }
     // Skip pure modifier presses.
+    if (text.at(0).unicode() < 0x20 && (mods & Qt::AltModifier)) {
+        return {};
+    }
     if (key == Qt::Key_Shift || key == Qt::Key_Control || key == Qt::Key_Alt || key == Qt::Key_Meta) {
         return {};
     }
@@ -752,7 +777,7 @@ void MultiExecPage::resizeEvent(QResizeEvent* event)
     }
     // Re-pick grid only when a different column count would yield bigger tiles.
     int currentCols = 0;
-    for (int c = 0; c < 16; ++c) {
+    for (int c = 0; c < m_grid->columnCount(); ++c) {
         if (m_grid->columnStretch(c) > 0) {
             ++currentCols;
         }
@@ -782,8 +807,11 @@ bool MultiExecPage::eventFilter(QObject* watched, QEvent* event)
             }
             return false;
         }
-        if (keyEvent->matches(QKeySequence::Copy)
-            || keyEvent->matches(QKeySequence::Cut)
+        // Ctrl+C / Ctrl+X only copy when something is selected; otherwise they
+        // belong to the hosts (interrupting a command is what Ctrl+C is for).
+        const bool clipboardKey = keyEvent->matches(QKeySequence::Copy)
+            || keyEvent->matches(QKeySequence::Cut);
+        if ((clipboardKey && m_promptEdit->hasSelectedText())
             || keyEvent->matches(QKeySequence::SelectAll)
             || keyEvent->matches(QKeySequence::Undo)
             || keyEvent->matches(QKeySequence::Redo)) {
@@ -798,6 +826,9 @@ bool MultiExecPage::eventFilter(QObject* watched, QEvent* event)
         if (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter) {
             m_promptEdit->clear();
             return true; // swallow newline in the line edit
+        }
+        if (keyEvent->key() == Qt::Key_Tab || keyEvent->key() == Qt::Key_Backtab) {
+            return true; // completion on the hosts must not move the focus here
         }
         // Let printable keys update the prompt for local feedback.
         return false;

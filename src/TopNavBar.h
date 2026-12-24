@@ -82,6 +82,7 @@ private:
     bool m_statsHaveData = false;
     bool m_statsCompact = false;
     bool m_workspaceActive = false;
+    bool m_rebuildPending = false; // tabs changed while one was being dragged
     QString m_xmodemSessionId;
 
     QThread* m_statsThread = nullptr;

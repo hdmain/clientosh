@@ -51,6 +51,7 @@ protected:
     void run() override;
 
 private:
+    void runAttempt();
     void cleanup();
     void abortTransport();
     bool stopRequested() const;
@@ -76,6 +77,7 @@ private:
     bool m_resizePending = false;
     bool m_stopRequested = false;
     bool m_restartRequested = false;
+    bool m_active = false; // the worker loop still accepts restart requests
     bool m_connected = false;
 
     ssh_session m_session = nullptr;

@@ -585,7 +585,7 @@ Settings are persisted as an INI file via Qt's `QSettings` (e.g. `%APPDATA%/clie
 - [x] Addon marketplace (install from catalog)
 - [x] AI agent addon (OpenAI-compatible terminal agent)
 - [x] Client-side proxy routing (HTTP / SOCKS4 / SOCKS5; Gist sync bypass)
-- [ ] **Host-key verification** (see security note below)
+- [x] Host-key verification (fingerprint prompt, warning when a key changes)
 - [ ] SSH agent forwarding / SOCKS proxy / TCP forwarding
 - [ ] Multi-host broadcast / scripted command sender
 - [ ] Portable (green) session export/import
@@ -605,7 +605,7 @@ Contributions are welcome! Please:
 
 The **CI** workflow builds and smoke-tests the project on Ubuntu, macOS, and Windows (MSYS2) for every push and PR. The **Beta** and **Release** workflows use the same packaging pipeline for Windows, Linux, Arch Linux, and macOS. Every push to `main` replaces the rolling beta, while a `v*` tag creates a stable release - each with checksums.
 
-> 🔐 **Security note:** host-key checking is intentionally disabled to keep the local client raw and friction-free. Prefer running clientosh on **trusted networks** until key verification (the top roadmap item) lands.
+> 🔐 **Security note:** on the first connection clientosh shows the server's SHA-256 key fingerprint and asks before sending any credentials. Accepted keys are kept in `known_hosts` in the application data folder (separate from `~/.ssh/known_hosts`); if a key later changes, you get a warning and nothing is sent until you accept the new one. This covers the terminal, SFTP, server-to-server transfers, and stats. **Telnet has no such protection.**
 
 > 💡 **Pro tip:** bump the numeric product version once in `project(VERSION ...)`. CMake then adds the selected build channel consistently to About, Windows resources, installers, and Linux package metadata.
 

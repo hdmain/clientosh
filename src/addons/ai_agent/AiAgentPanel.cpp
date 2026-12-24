@@ -173,6 +173,7 @@ AiAgentPanel::AiAgentPanel(AddonHostContext* ctx, QWidget* parent)
         m_streamUiTimer->stop();
         m_streamActive = false;
         m_streamDisplayed = false;
+        dropEmptyThinkBlock();
         clearLiveStreamBlocks();
         appendTranscriptBlock(QStringLiteral("### Error\n\n```\n%1\n```\n").arg(err));
         setPhase(Phase::Idle);
@@ -203,6 +204,9 @@ AiAgentPanel::AiAgentPanel(AddonHostContext* ctx, QWidget* parent)
 void AiAgentPanel::setSessionContext(const QString& host, const QString& user, int port,
                                      const QString& cwdHint)
 {
+    if (host != m_host || user != m_user || port != m_port) {
+        m_cwd.clear(); // the directory belonged to the previous session
+    }
     m_host = host;
     m_user = user;
     m_port = port;
@@ -339,6 +343,32 @@ void AiAgentPanel::setOrUpdateLiveBlock(int* index, const QString& markdownBlock
         m_transcriptBlocks.push_back(markdownBlock);
         *index = m_transcriptBlocks.size() - 1;
     }
+}
+
+void AiAgentPanel::dropEmptyThinkBlock()
+{
+    if (m_liveThinkIdx < 0 || m_liveThinkIdx >= m_transcriptBlocks.size()
+        || m_transcriptBlocks.at(m_liveThinkIdx) != formatThinkMarkdown(QString(), true)) {
+        return;
+    }
+    m_transcriptBlocks.removeAt(m_liveThinkIdx);
+    if (m_liveBodyIdx > m_liveThinkIdx) {
+        --m_liveBodyIdx;
+    }
+    m_liveThinkIdx = -1;
+}
+
+QString AiAgentPanel::currentTarget() const
+{
+    if (!m_ctx || !m_ctx->sessionContextProvider()) {
+        return {};
+    }
+    QString host;
+    QString user;
+    int port = 0;
+    QString cwd;
+    m_ctx->sessionContextProvider()(&host, &user, &port, &cwd);
+    return QStringLiteral("%1\n%2\n%3").arg(user, host, QString::number(port));
 }
 
 void AiAgentPanel::clearLiveStreamBlocks()
@@ -523,8 +553,9 @@ void AiAgentPanel::submitPrompt()
         int port = 22;
         QString cwd;
         m_ctx->sessionContextProvider()(&host, &user, &port, &cwd);
-        setSessionContext(host, user, port, cwd.isEmpty() ? m_cwd : cwd);
+        setSessionContext(host, user, port, cwd);
     }
+    m_goalTarget = currentTarget();
 
     requestModelTurn();
 }
@@ -573,6 +604,7 @@ void AiAgentPanel::handleAssistant(const QString& text)
             setOrUpdateLiveBlock(&m_liveBodyIdx,
                                  QStringLiteral("### Agent\n\n%1\n").arg(body.trimmed()));
         }
+        dropEmptyThinkBlock();
         refreshTranscript();
     }
     m_liveThinkIdx = -1;
@@ -617,7 +649,7 @@ void AiAgentPanel::showNextPendingAction()
     }
 
     const AiPendingAction& a = m_actionQueue.at(m_actionIndex);
-    if (isAutoApprovedCommand(a.command)) {
+    if (currentTarget() == m_goalTarget && isAutoApprovedCommand(a.command)) {
         m_confirmBox->hide();
         appendTranscriptBlock(
             QStringLiteral("_Auto-ran read-only:_ `%1`\n").arg(a.command));
@@ -648,6 +680,13 @@ void AiAgentPanel::runCurrentAction()
     if (m_actionIndex < 0 || m_actionIndex >= m_actionQueue.size() || !m_ctx) {
         m_confirmBox->hide();
         setPhase(Phase::Idle);
+        return;
+    }
+
+    if (currentTarget() != m_goalTarget) {
+        // The user switched tabs: the command was meant for another machine.
+        stopAgent(QStringLiteral("The active session changed, so the queued commands were not run. "
+                                 "Switch back and send the goal again."));
         return;
     }
 
@@ -684,6 +723,12 @@ void AiAgentPanel::beginObserveAfterRun(const QString& command)
 
 void AiAgentPanel::finishObserve(const QString& command)
 {
+    if (currentTarget() != m_goalTarget) {
+        // Never report another session's screen as this command's output.
+        stopAgent(QStringLiteral("The active session changed while a command was running."));
+        return;
+    }
+
     QString observation;
     if (m_ctx && m_ctx->captureTerminal()) {
         observation = m_ctx->captureTerminal()(kCaptureLines);
@@ -772,6 +817,7 @@ void AiAgentPanel::stopAgent(const QString& reason)
     m_streamUiTimer->stop();
     m_streamActive = false;
     m_streamDisplayed = false;
+    dropEmptyThinkBlock();
     m_liveThinkIdx = -1;
     m_liveBodyIdx = -1;
     m_streamContent.clear();
@@ -826,6 +872,26 @@ bool AiAgentPanel::isAutoApprovedCommand(const QString& command)
 {
     const QString cmd = command.trimmed();
     if (cmd.isEmpty() || cmd.size() > 500) {
+        return false;
+    }
+
+    // Shell syntax that can run something else than the words checked below:
+    // command/process substitution, backgrounding, expansions, control bytes.
+    for (const QChar ch : cmd) {
+        if (ch.unicode() < 0x20 || ch.unicode() == 0x7f) {
+            return false;
+        }
+    }
+    static const QRegularExpression shellTricks(QStringLiteral(R"([`&;<>(){}\\]|\$[^A-Za-z_])"));
+    if (shellTricks.match(cmd).hasMatch()) {
+        return false;
+    }
+    // Options that make an otherwise read-only tool execute or write.
+    static const QRegularExpression writingOptions(QStringLiteral(
+        R"((?:^|\s)-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)\b)"
+        R"(|(?:^|\s)--(?:pre|pager|output|ext-diff|vacuum-\S*|rotate|flush|sync|relinquish-var|write|system|load|set|clear|read-clear|console-\S*|hostname-bin|compile|follow)\b)"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (writingOptions.match(cmd).hasMatch()) {
         return false;
     }
 
@@ -893,7 +959,53 @@ bool AiAgentPanel::isAutoApprovedCommand(const QString& command)
         if (toks.isEmpty()) {
             return false;
         }
+        // Quoting or variables in the command word hide what really runs.
+        static const QRegularExpression plainWord(QStringLiteral("^[A-Za-z0-9_./+-]+$"));
+        if (!plainWord.match(toks.first()).hasMatch()) {
+            return false;
+        }
         const QString bin = baseName(toks.first());
+        const QStringList args = toks.mid(1);
+
+        // Tools that also change settings: accept only their plain reading form.
+        static const QSet<QString> bareOnly = {
+            QStringLiteral("env"), QStringLiteral("hostname"), QStringLiteral("date"),
+            QStringLiteral("dmesg"), QStringLiteral("ifconfig"),
+        };
+        if (bareOnly.contains(bin) && !args.isEmpty()) {
+            return false;
+        }
+        if (bin == QLatin1String("sysctl")
+            && (cmd.contains(QLatin1Char('=')) || args.contains(QStringLiteral("-w"))
+                || args.contains(QStringLiteral("-p")))) {
+            return false;
+        }
+        if ((bin == QLatin1String("tree") && args.contains(QStringLiteral("-o")))
+            || (bin == QLatin1String("file") && args.contains(QStringLiteral("-C")))) {
+            return false;
+        }
+        if (bin == QLatin1String("ip")) {
+            static const QSet<QString> objects = {
+                QStringLiteral("a"),     QStringLiteral("addr"),      QStringLiteral("address"),
+                QStringLiteral("l"),     QStringLiteral("link"),      QStringLiteral("r"),
+                QStringLiteral("route"), QStringLiteral("n"),         QStringLiteral("neigh"),
+                QStringLiteral("rule"),
+            };
+            static const QSet<QString> verbs = {
+                QStringLiteral("show"), QStringLiteral("list"), QStringLiteral("ls"),
+                QStringLiteral("get"),
+            };
+            QStringList words;
+            for (const QString& arg : args) {
+                if (!arg.startsWith(QLatin1Char('-'))) {
+                    words << arg.toLower();
+                }
+            }
+            if (words.isEmpty() || !objects.contains(words.first())
+                || (words.size() > 1 && !verbs.contains(words.at(1)))) {
+                return false;
+            }
+        }
 
         if (bin == QLatin1String("systemctl")) {
             if (toks.size() < 2) {
@@ -918,7 +1030,7 @@ bool AiAgentPanel::isAutoApprovedCommand(const QString& command)
             const QString sub = toks.at(1).toLower();
             static const QSet<QString> ok = {
                 QStringLiteral("status"), QStringLiteral("log"), QStringLiteral("diff"),
-                QStringLiteral("show"), QStringLiteral("branch"), QStringLiteral("remote"),
+                QStringLiteral("show"),
                 QStringLiteral("rev-parse"), QStringLiteral("ls-files"),
             };
             if (!ok.contains(sub)) {

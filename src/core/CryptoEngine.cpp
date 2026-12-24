@@ -49,11 +49,11 @@ QByteArray CryptoEngine::encrypt(const QByteArray& key, const QByteArray& plaint
     // salt is stored with the blob for callers that derive a per-file key.
     QByteArray salt(kSaltBytes, Qt::Uninitialized);
     for (int i = 0; i < kSaltBytes; ++i) {
-        salt[i] = char(QRandomGenerator::global()->bounded(256));
+        salt[i] = char(QRandomGenerator::system()->bounded(256));
     }
     QByteArray nonce(kNonceBytes, Qt::Uninitialized);
     for (int i = 0; i < kNonceBytes; ++i) {
-        nonce[i] = char(QRandomGenerator::global()->bounded(256));
+        nonce[i] = char(QRandomGenerator::system()->bounded(256));
     }
 
     EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();

@@ -5,6 +5,7 @@
 
 #include <libssh/libssh.h>
 
+#include <QElapsedTimer>
 #include <QHostAddress>
 #include <QNetworkAccessManager>
 #include <QTcpSocket>
@@ -25,17 +26,36 @@ QString proxyPasswordKeyName()
     return KeyringAdapter::servicePrefix() + QStringLiteral(".") + QLatin1String(kProxyPasswordKey);
 }
 
-void setSocketBlocking(QTcpSocket& socket)
+/**
+ * Duplicate the connected socket for libssh and put the copy in blocking mode.
+ * libssh closes the descriptor it is given; sharing Qt's own would close it twice
+ * and leave Qt's notifiers competing with libssh for incoming data.
+ */
+socket_t duplicateForSsh(QTcpSocket& socket)
 {
     const qintptr handle = socket.socketDescriptor();
     if (handle == -1) {
-        return;
+        return SSH_INVALID_SOCKET;
     }
 #ifdef Q_OS_WIN
-    u_long mode = 0;
-    ioctlsocket(static_cast<SOCKET>(handle), FIONBIO, &mode);
+    WSAPROTOCOL_INFOW info{};
+    if (WSADuplicateSocketW(static_cast<SOCKET>(handle), GetCurrentProcessId(), &info) != 0) {
+        return SSH_INVALID_SOCKET;
+    }
+    const SOCKET copy = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+                                   &info, 0, WSA_FLAG_OVERLAPPED);
+    return copy == INVALID_SOCKET ? SSH_INVALID_SOCKET : static_cast<socket_t>(copy);
 #else
-    const int fd = static_cast<int>(handle);
+    return fcntl(static_cast<int>(handle), F_DUPFD_CLOEXEC, 0);
+#endif
+}
+
+void setBlocking(socket_t fd)
+{
+#ifdef Q_OS_WIN
+    u_long mode = 0;
+    ioctlsocket(static_cast<SOCKET>(fd), FIONBIO, &mode);
+#else
     const int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) {
         fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
@@ -43,18 +63,38 @@ void setSocketBlocking(QTcpSocket& socket)
 #endif
 }
 
+// Set for the duration of one handshake on this thread.
+thread_local const std::function<bool()>* t_cancelled = nullptr;
+
+bool cancelRequested()
+{
+    return t_cancelled && *t_cancelled && (*t_cancelled)();
+}
+
 bool waitForData(QTcpSocket& socket, int timeoutMs, QString* errorOut)
 {
-    if (socket.bytesAvailable() > 0) {
-        return true;
-    }
-    if (!socket.waitForReadyRead(timeoutMs)) {
-        if (errorOut) {
-            const QString err = socket.errorString();
-            *errorOut = err.isEmpty() ? QStringLiteral("timed out waiting for proxy response")
-                                      : err;
+    QElapsedTimer clock;
+    clock.start();
+    while (socket.bytesAvailable() <= 0) {
+        if (cancelRequested()) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("cancelled");
+            }
+            return false;
         }
-        return false;
+        const int left = timeoutMs - int(clock.elapsed());
+        if (left > 0 && socket.waitForReadyRead(qMin(left, 200))) {
+            continue;
+        }
+        if (left <= 0 || socket.error() != QAbstractSocket::SocketTimeoutError
+            || socket.state() != QAbstractSocket::ConnectedState) {
+            if (errorOut) {
+                const QString err = socket.errorString();
+                *errorOut = left <= 0 || err.isEmpty()
+                    ? QStringLiteral("timed out waiting for proxy response") : err;
+            }
+            return false;
+        }
     }
     return true;
 }
@@ -89,8 +129,10 @@ bool connectToProxyServer(QTcpSocket& socket, QString* errorOut)
     const QString proxyHost = AppSettings::proxyHost().trimmed();
     const int proxyPort = AppSettings::proxyPort();
     socket.setProxy(QNetworkProxy::NoProxy);
+    // Never buffer ahead: bytes after the proxy reply belong to the SSH handshake.
+    socket.setReadBufferSize(1);
     socket.connectToHost(proxyHost, quint16(proxyPort));
-    if (!socket.waitForConnected(15000)) {
+    if (!socket.waitForConnected(10000)) {
         if (errorOut) {
             *errorOut = QStringLiteral("could not reach proxy %1:%2 — %3")
                             .arg(proxyHost)
@@ -107,6 +149,14 @@ bool socks5Tunnel(QTcpSocket& socket, const QString& host, int port, QString* er
     const bool auth = AppSettings::proxyAuthEnabled();
     const QString user = AppSettings::proxyUsername();
     const QString pass = NetworkProxy::loadPassword();
+
+    // Every length below is a single byte on the wire.
+    if (host.toUtf8().size() > 255 || user.toUtf8().size() > 255 || pass.toUtf8().size() > 255) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("host name or proxy credentials are too long for SOCKS5");
+        }
+        return false;
+    }
 
     QByteArray greeting;
     greeting.append(char(0x05));
@@ -163,14 +213,21 @@ bool socks5Tunnel(QTcpSocket& socket, const QString& host, int port, QString* er
         }
     }
 
-    const QByteArray hostBytes = host.toUtf8();
     QByteArray request;
     request.append(char(0x05)); // VER
     request.append(char(0x01)); // CONNECT
     request.append(char(0x00)); // RSV
-    request.append(char(0x03)); // ATYP = domain
-    request.append(char(hostBytes.size()));
-    request.append(hostBytes);
+    const QHostAddress literal(host);
+    if (literal.protocol() == QAbstractSocket::IPv6Protocol) {
+        request.append(char(0x04)); // ATYP = IPv6
+        const Q_IPV6ADDR ip = literal.toIPv6Address();
+        request.append(reinterpret_cast<const char*>(ip.c), 16);
+    } else {
+        const QByteArray hostBytes = host.toUtf8();
+        request.append(char(0x03)); // ATYP = domain
+        request.append(char(hostBytes.size()));
+        request.append(hostBytes);
+    }
     request.append(char((port >> 8) & 0xff));
     request.append(char(port & 0xff));
     if (!writeAll(socket, request, 10000, errorOut)) {
@@ -214,6 +271,12 @@ bool socks4Tunnel(QTcpSocket& socket, const QString& host, int port, QString* er
 {
     QHostAddress addr;
     const bool useHostname = !addr.setAddress(host);
+    if (!useHostname && addr.protocol() != QAbstractSocket::IPv4Protocol) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("SOCKS4 proxies do not support IPv6 addresses");
+        }
+        return false;
+    }
 
     QByteArray request;
     request.append(char(0x04)); // VN
@@ -259,9 +322,11 @@ bool socks4Tunnel(QTcpSocket& socket, const QString& host, int port, QString* er
 
 bool httpConnectTunnel(QTcpSocket& socket, const QString& host, int port, QString* errorOut)
 {
+    const QString target = host.contains(QLatin1Char(':')) && !host.startsWith(QLatin1Char('['))
+        ? QLatin1Char('[') + host + QLatin1Char(']') : host;
     QString request = QStringLiteral("CONNECT %1:%2 HTTP/1.1\r\n"
                                      "Host: %1:%2\r\n")
-                          .arg(host)
+                          .arg(target)
                           .arg(port);
     if (AppSettings::proxyAuthEnabled()) {
         const QString user = AppSettings::proxyUsername();
@@ -274,19 +339,25 @@ bool httpConnectTunnel(QTcpSocket& socket, const QString& host, int port, QStrin
         return false;
     }
 
-    if (!waitForData(socket, 15000, errorOut)) {
-        return false;
-    }
-    const QByteArray response = socket.readAll();
-    const int headerEnd = response.indexOf("\r\n\r\n");
-    if (headerEnd < 0) {
-        if (errorOut) {
-            *errorOut = QStringLiteral("HTTP proxy returned an incomplete CONNECT response");
+    // The header may arrive in pieces, and must be consumed exactly up to its end.
+    QByteArray response;
+    while (!response.endsWith("\r\n\r\n")) {
+        if (response.size() >= 16 * 1024) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("HTTP proxy returned an oversized CONNECT response");
+            }
+            return false;
         }
-        return false;
+        QByteArray byte;
+        if (!readExact(socket, 1, &byte, 15000, errorOut)) {
+            return false;
+        }
+        response.append(byte);
     }
     const QByteArray statusLine = response.left(response.indexOf("\r\n"));
-    if (!statusLine.contains(" 200 ")) {
+    const QList<QByteArray> statusParts = statusLine.split(' ');
+    const int statusCode = statusParts.size() > 1 ? statusParts.at(1).toInt() : 0;
+    if (statusCode < 200 || statusCode > 299) {
         if (errorOut) {
             *errorOut = QStringLiteral("HTTP proxy CONNECT failed: %1")
                             .arg(QString::fromUtf8(statusLine));
@@ -319,7 +390,6 @@ bool openManualTunnel(const QString& host, int port, SshProxyTunnel* tunnelOut, 
         return false;
     }
 
-    setSocketBlocking(*socket);
     if (tunnelOut) {
         tunnelOut->socket = std::move(socket);
     }
@@ -384,23 +454,30 @@ void applyApplicationProxy()
     QNetworkProxy::setApplicationProxy(networkProxyFromSettings());
 }
 
-bool openSshTunnel(const QString& host, int port, SshProxyTunnel* tunnelOut, QString* errorOut)
+bool openSshTunnel(const QString& host, int port, SshProxyTunnel* tunnelOut, QString* errorOut,
+                   const std::function<bool()>& cancelled)
 {
     if (!AppSettings::proxyEnabled() || AppSettings::proxyHost().trimmed().isEmpty()) {
         return true;
     }
-    return openManualTunnel(host, port, tunnelOut, errorOut);
+    t_cancelled = &cancelled;
+    const bool ok = openManualTunnel(host, port, tunnelOut, errorOut);
+    t_cancelled = nullptr;
+    return ok;
 }
 
-void applyTunnelToSshSession(ssh_session session, const SshProxyTunnel& tunnel)
+void applyTunnelToSshSession(ssh_session session, SshProxyTunnel& tunnel)
 {
     if (!session || !tunnel.socket) {
         return;
     }
-    const socket_t fd = static_cast<socket_t>(tunnel.socket->socketDescriptor());
+    const socket_t fd = duplicateForSsh(*tunnel.socket);
+    // Drop Qt's handle first: its notifiers keep the shared socket non-blocking.
+    tunnel.socket.reset();
     if (fd == SSH_INVALID_SOCKET) {
         return;
     }
+    setBlocking(fd);
     ssh_options_set(session, SSH_OPTIONS_FD, &fd);
     ssh_set_blocking(session, 1);
 }

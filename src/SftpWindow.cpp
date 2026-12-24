@@ -1,5 +1,6 @@
 #include "SftpWindow.h"
 #include "core/AppSettings.h"
+#include "core/SafeFileName.h"
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -40,6 +41,8 @@
 #include <QUuid>
 #include <QVBoxLayout>
 
+#include <utility>
+
 namespace {
 QToolButton* makeSftpBtn(const QString& icon, const QString& tip, QWidget* parent)
 {
@@ -73,11 +76,41 @@ bool isDotfile(const QString& name)
 {
     return name.startsWith(QLatin1Char('.')) && name != QLatin1String(".") && name != QLatin1String("..");
 }
+constexpr int kIsDirRole = Qt::UserRole;
+constexpr int kIsParentRole = Qt::UserRole + 2;
+constexpr int kLinkToDirRole = Qt::UserRole + 3;
+const QChar kQueueSep(0x1E);
+
+/** Real folders and links to folders; only the former may be removed as a folder. */
+bool opensAsDir(const QTableWidgetItem* item)
+{
+    return item->data(kIsDirRole).toBool() || item->data(kLinkToDirRole).toBool();
+}
+
+/**
+ * Stop a worker thread. If it is stuck in a network call, let it finish on its own:
+ * destroying a running QThread aborts the application.
+ * @return false when the thread is still running.
+ */
+bool retireThread(QThread* thread)
+{
+    thread->quit();
+    if (thread->wait(3000)) {
+        delete thread;
+        return true;
+    }
+    thread->setParent(nullptr);
+    QObject::connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    if (thread->isFinished()) {
+        thread->deleteLater();
+    }
+    return false;
+}
 }
 
 QIcon SftpWindow::iconForEntry(const SftpEntry& entry)
 {
-    if (entry.isLink) {
+    if (entry.isLink && !entry.linkToDir) {
         return QIcon(QStringLiteral(":/icons/filetypes/file-link.svg"));
     }
     if (entry.isDir) {
@@ -299,6 +332,36 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
         QMessageBox::warning(this, QStringLiteral("sftp"), e);
     });
     connect(m_client, &SftpClient::operationFinished, this, [this](bool ok, const QString& msg) {
+        if (m_pendingDeletes > 0) {
+            if (!ok) {
+                m_deleteErrors.push_back(msg);
+            }
+            if (--m_pendingDeletes > 0) {
+                return;
+            }
+            setBrowseBusy(false);
+            const QStringList errors = m_deleteErrors;
+            m_deleteErrors.clear();
+            refresh();
+            if (!errors.isEmpty()) {
+                QString text = errors.mid(0, 10).join(QLatin1Char('\n'));
+                if (errors.size() > 10) {
+                    text += QStringLiteral("\n… and %1 more").arg(errors.size() - 10);
+                }
+                QMessageBox::warning(this, QStringLiteral("sftp"), text);
+            }
+            return;
+        }
+        // If the renamed file is being auto-edited, keep tracking it under the new path.
+        if (!m_renameFrom.isEmpty()) {
+            if (ok && m_editedFiles.contains(m_renameFrom)) {
+                EditedRemoteFile moved = m_editedFiles.take(m_renameFrom);
+                moved.remotePath = m_renameTo;
+                m_editedFiles.insert(m_renameTo, moved);
+            }
+            m_renameFrom.clear();
+            m_renameTo.clear();
+        }
         setBrowseBusy(false);
         m_status->setText(msg);
         if (ok) {
@@ -330,9 +393,9 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
         }
         setBrowseBusy(true);
         QMetaObject::invokeMethod(m_client, "listDirectory", Qt::QueuedConnection,
-                                  Q_ARG(QString, m_pathEdit->text().trimmed()));
+                                  Q_ARG(QString, m_pathEdit->text().trimmed().replace(QLatin1Char('\\'), QLatin1Char('/'))));
     });
-    connect(m_table, &QTableWidget::cellDoubleClicked, this, [this](int, int) { openOrEditSelected(); });
+    // Covers both Enter and double click; handling cellDoubleClicked too would run it twice.
     connect(m_table, &QTableWidget::itemActivated, this, [this](QTableWidgetItem*) {
         openOrEditSelected();
     });
@@ -343,10 +406,9 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
     m_fileWatcher = new QFileSystemWatcher(this);
     connect(m_fileWatcher, &QFileSystemWatcher::fileChanged, this,
             [this](const QString& localPath) {
-                // Debounce: multiple writes from editors can fire this repeatedly;
-                // the periodic timer does the actual mtime comparison and upload.
+                // Editors write in several steps or replace the file; wait for it to settle.
                 Q_UNUSED(localPath)
-                checkEditedFiles();
+                QTimer::singleShot(500, this, &SftpWindow::checkEditedFiles);
             });
     m_syncTimer = new QTimer(this);
     m_syncTimer->setInterval(15 * 1000);
@@ -365,26 +427,39 @@ SftpWindow::~SftpWindow()
     if (m_syncTimer) {
         m_syncTimer->stop();
     }
-    for (auto it = m_editedFiles.constBegin(); it != m_editedFiles.constEnd(); ++it) {
-        if (m_fileWatcher && m_fileWatcher->files().contains(it->localPath)) {
-            m_fileWatcher->removePath(it->localPath);
+    QStringList unsaved;
+    for (const EditedRemoteFile& file : std::as_const(m_editedFiles)) {
+        const QFileInfo local(file.localPath);
+        const bool uploading = !m_pendingEditUploads.isEmpty()
+            && m_pendingEditUploads.first() == file.remotePath;
+        if (local.exists() && (uploading || local.lastModified() != file.lastModified)) {
+            unsaved.push_back(QDir::toNativeSeparators(file.localPath));
+            continue; // the only copy of the user's changes
         }
-        QFile::remove(it->localPath);
+        discardEditedCopy(file);
     }
     m_editedFiles.clear();
-    if (m_transferClient) {
-        QMetaObject::invokeMethod(m_transferClient, "disconnectHost", Qt::QueuedConnection);
+    if (!unsaved.isEmpty()) {
+        auto* box = new QMessageBox(QMessageBox::Warning, QStringLiteral("sftp"),
+                                    QStringLiteral("These edited files were not uploaded before the "
+                                                   "SFTP view closed. Your changes are kept here:\n\n%1")
+                                        .arg(unsaved.join(QLatin1Char('\n'))),
+                                    QMessageBox::Ok);
+        box->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->show();
     }
-    if (m_transferThread) {
-        m_transferThread->quit();
-        m_transferThread->wait(3000);
+    for (SftpClient* client : {m_transferClient, m_client}) {
+        if (client) {
+            disconnect(client, nullptr, this, nullptr);
+            client->requestClose();
+            QMetaObject::invokeMethod(client, "disconnectHost", Qt::QueuedConnection);
+        }
     }
-    if (m_client) {
-        QMetaObject::invokeMethod(m_client, "disconnectHost", Qt::QueuedConnection);
-    }
-    if (m_thread) {
-        m_thread->quit();
-        m_thread->wait(3000);
+    for (QThread* thread : {m_transferThread, m_thread}) {
+        if (thread) {
+            retireThread(thread);
+        }
     }
 }
 
@@ -528,25 +603,30 @@ void SftpWindow::ensureTransferClient()
                 // Edit download / auto-upload completions take priority over the queue.
                 if (m_pendingEditDownload) {
                     m_transferInFlight = false;
-                    m_cancelBtn->hide();
-                    resetTransferSpeed();
+                    resetProgressUi();
                     const QString remote = m_pendingEditRemote;
                     const QString local = m_pendingEditLocal;
                     m_pendingEditDownload = false;
                     m_pendingEditRemote.clear();
                     m_pendingEditLocal.clear();
-                    onDownloadedForEdit(ok, msg, remote, local);
+                    const bool cancelled = m_cancelling;
+                    m_cancelling = false;
+                    if (cancelled && !ok) {
+                        QDir(QFileInfo(local).absolutePath()).removeRecursively();
+                        m_status->setText(QStringLiteral("transfers cancelled"));
+                    } else {
+                        onDownloadedForEdit(ok, msg, remote, local);
+                    }
+                    pumpQueue(); // items added while the download was running
                     return;
                 }
                 if (!m_pendingEditUploads.isEmpty()) {
                     m_transferInFlight = false;
-                    m_cancelBtn->hide();
-                    resetTransferSpeed();
+                    m_cancelling = false;
+                    resetProgressUi();
                     const QString remote = m_pendingEditUploads.takeFirst();
                     onEditedFileUploaded(ok, msg, remote);
-                    if (!m_transferQueue.isEmpty() && !m_cancelling) {
-                        pumpQueue();
-                    }
+                    pumpQueue();
                     return;
                 }
 
@@ -698,7 +778,8 @@ void SftpWindow::populateTable()
         auto* nameItem = new QTableWidgetItem(iconForEntry(e), e.name);
         nameItem->setData(Qt::UserRole, e.isDir);
         nameItem->setData(Qt::UserRole + 1, e.isLink);
-        nameItem->setData(Qt::UserRole + 2, false);
+        nameItem->setData(kIsParentRole, false);
+        nameItem->setData(kLinkToDirRole, e.linkToDir);
         if (e.isDir) {
             nameItem->setForeground(QColor(0x9a, 0x9a, 0x9a));
         }
@@ -778,8 +859,7 @@ void SftpWindow::openOrEditSelected()
         goUp();
         return;
     }
-    const bool isDir = item->data(Qt::UserRole).toBool();
-    if (isDir) {
+    if (opensAsDir(item)) {
         setBrowseBusy(true);
         QMetaObject::invokeMethod(m_client, "listDirectory", Qt::QueuedConnection,
                                   Q_ARG(QString, joinRemote(item->text())));
@@ -809,7 +889,7 @@ void SftpWindow::downloadSelected()
         if (item->data(Qt::UserRole + 2).toBool()) {
             continue; // skip parent ".."
         }
-        if (item->data(Qt::UserRole).toBool()) {
+        if (opensAsDir(item)) {
             continue; // skip dirs for now
         }
         files.push_back(item->text());
@@ -819,8 +899,41 @@ void SftpWindow::downloadSelected()
         return;
     }
 
+    const QString remoteDir = joinRemote(QString()); // ends with '/'
     const QString destDir = QFileDialog::getExistingDirectory(this, QStringLiteral("Download to"));
     if (destDir.isEmpty()) {
+        return;
+    }
+
+    // Names come from the server: some cannot exist here, others could leave the folder.
+    QStringList invalid;
+    QStringList existing;
+    for (const QString& f : std::as_const(files)) {
+        if (!isSafeLocalFileName(f)) {
+            invalid.push_back(f);
+        } else if (QFileInfo::exists(destDir + QLatin1Char('/') + f)) {
+            existing.push_back(f);
+        }
+    }
+    if (!invalid.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("Download"),
+                             QStringLiteral("These names are not valid on this system and will be skipped:\n%1")
+                                 .arg(invalid.mid(0, 10).join(QLatin1Char('\n'))));
+        for (const QString& f : std::as_const(invalid)) {
+            files.removeAll(f);
+        }
+    }
+    if (!existing.isEmpty()
+        && QMessageBox::question(this, QStringLiteral("Download"),
+                                 QStringLiteral("Replace %1 existing file(s)?\n%2")
+                                     .arg(existing.size())
+                                     .arg(existing.mid(0, 10).join(QLatin1Char('\n'))))
+            != QMessageBox::Yes) {
+        for (const QString& f : std::as_const(existing)) {
+            files.removeAll(f);
+        }
+    }
+    if (files.isEmpty()) {
         return;
     }
 
@@ -829,10 +942,10 @@ void SftpWindow::downloadSelected()
         m_doneItems = 0;
         m_queuedItems = 0;
     }
-    for (const QString& f : files) {
+    for (const QString& f : std::as_const(files)) {
         ++m_queuedItems;
-        m_transferQueue.push_back(QStringLiteral("dl:%1:%2")
-                                      .arg(joinRemote(f), destDir + QLatin1Char('/') + f));
+        m_transferQueue.push_back(QStringLiteral("dl:") + remoteDir + f + kQueueSep + destDir
+                                  + QLatin1Char('/') + f);
     }
     m_progress->show();
     m_cancelBtn->show();
@@ -880,14 +993,12 @@ void SftpWindow::uploadLocalPathsTo(const QStringList& paths, const QString& rem
         m_doneItems = 0;
         m_queuedItems = 0;
     }
-    // Use RS (0x1E) as delimiter — never valid in Windows/Unix filenames.
-    const QChar sep(0x1E);
     for (const QString& p : paths) {
         if (!QFileInfo::exists(p)) {
             continue;
         }
         ++m_queuedItems;
-        m_transferQueue.push_back(QStringLiteral("uu:%1%2%3").arg(p, QString(sep), targetDir));
+        m_transferQueue.push_back(QStringLiteral("uu:") + p + kQueueSep + targetDir);
     }
     if (m_transferQueue.isEmpty() && starting) {
         return;
@@ -902,12 +1013,18 @@ void SftpWindow::uploadLocalPathsTo(const QStringList& paths, const QString& rem
 
 void SftpWindow::cancelTransfers()
 {
-    m_cancelling = true;
     m_transferQueue.clear();
     m_doneItems = 0;
     m_queuedItems = 0;
-    m_status->setText(QStringLiteral("cancelling…"));
     resetTransferSpeed();
+    if (!m_transferInFlight && !m_xfer) {
+        // Nothing will report back, so there is nothing to wait for.
+        resetProgressUi();
+        m_status->setText(QStringLiteral("transfers cancelled"));
+        return;
+    }
+    m_cancelling = true;
+    m_status->setText(QStringLiteral("cancelling…"));
 
     if (m_xfer) {
         m_xfer->requestCancel();
@@ -921,14 +1038,14 @@ void SftpWindow::cancelTransfers()
 
 void SftpWindow::pumpQueue()
 {
-    if (!m_transferClient || m_transferQueue.isEmpty()) {
+    if (!m_transferClient || m_transferInFlight || m_transferQueue.isEmpty()) {
         return;
     }
     const QString item = m_transferQueue.takeFirst();
     resetTransferSpeed();
 
     if (item.startsWith(QLatin1String("dl:"))) {
-        const int sep = item.indexOf(QLatin1Char(':'), 3);
+        const int sep = item.indexOf(kQueueSep, 3);
         const QString remote = item.mid(3, sep - 3);
         const QString local = item.mid(sep + 1);
         m_transferInFlight = true;
@@ -940,44 +1057,9 @@ void SftpWindow::pumpQueue()
         return;
     }
 
-    const QChar rs(0x1E);
-    QString payload = item.mid(3);
-    QString path;
-    QString dir = m_cwd;
-    const int rsPos = payload.indexOf(rs);
-    if (rsPos != -1) {
-        path = payload.left(rsPos);
-        dir = payload.mid(rsPos + 1);
-        if (dir.isEmpty()) {
-            dir = m_cwd;
-        }
-    } else {
-        // Legacy queues ("uu:<local>|<dir>" or "uu:<local>") — try RS first,
-        // then fall back to '|' heuristic.
-        if (payload.contains(QLatin1Char('|'))) {
-            int best = -1;
-            int scan = -1;
-            while ((scan = payload.indexOf(QLatin1Char('|'), scan + 1)) != -1) {
-                if (QFileInfo::exists(payload.left(scan))) {
-                    best = scan;
-                }
-            }
-            if (best == -1) {
-                best = payload.lastIndexOf(QLatin1Char('|'));
-            }
-            if (best != -1) {
-                path = payload.left(best);
-                dir = payload.mid(best + 1);
-                if (dir.isEmpty()) {
-                    dir = m_cwd;
-                }
-            } else {
-                path = payload;
-            }
-        } else {
-            path = payload;
-        }
-    }
+    const int sep = item.indexOf(kQueueSep, 3);
+    const QString path = item.mid(3, sep - 3);
+    const QString dir = item.mid(sep + 1);
     m_transferInFlight = true;
     m_progress->show();
     m_cancelBtn->show();
@@ -1012,25 +1094,44 @@ void SftpWindow::deleteSelected()
     if (rows.isEmpty()) {
         return;
     }
-    auto* item = m_table->item(rows.first().row(), 0);
-    if (!item) {
-        return;
+    QVector<QPair<QString, bool>> targets; // remote path, is folder
+    QStringList names;
+    for (const QModelIndex& idx : rows) {
+        auto* item = itemAtRow(idx.row());
+        if (!item || item->data(kIsParentRole).toBool()) {
+            continue;
+        }
+        names.push_back(item->text());
+        targets.push_back({joinRemote(item->text()), item->data(kIsDirRole).toBool()});
     }
-    if (item->data(Qt::UserRole + 2).toBool()) {
+    if (targets.isEmpty()) {
         m_status->setText(QStringLiteral("cannot delete parent directory"));
         return;
     }
-    const bool isDir = item->data(Qt::UserRole).toBool();
-    const QString name = item->text();
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Delete"),
-        QStringLiteral("Delete %1 “%2”?").arg(isDir ? QStringLiteral("folder") : QStringLiteral("file"), name));
-    if (answer != QMessageBox::Yes) {
+    QString question;
+    if (targets.size() == 1) {
+        question = QStringLiteral("Delete %1 “%2”?")
+                       .arg(targets.first().second ? QStringLiteral("folder") : QStringLiteral("file"),
+                            names.first());
+    } else {
+        question = QStringLiteral("Delete %1 items?\n%2")
+                       .arg(targets.size())
+                       .arg(names.mid(0, 10).join(QLatin1Char('\n')));
+        if (names.size() > 10) {
+            question += QStringLiteral("\n… and %1 more").arg(names.size() - 10);
+        }
+    }
+    if (QMessageBox::question(this, QStringLiteral("Delete"), question) != QMessageBox::Yes
+        || m_browseBusy) {
         return;
     }
     setBrowseBusy(true);
-    QMetaObject::invokeMethod(m_client, "removePath", Qt::QueuedConnection,
-                              Q_ARG(QString, joinRemote(name)), Q_ARG(bool, isDir));
+    m_deleteErrors.clear();
+    m_pendingDeletes = int(targets.size());
+    for (const auto& target : std::as_const(targets)) {
+        QMetaObject::invokeMethod(m_client, "removePath", Qt::QueuedConnection,
+                                  Q_ARG(QString, target.first), Q_ARG(bool, target.second));
+    }
 }
 
 QTableWidgetItem* SftpWindow::itemAtRow(int row) const
@@ -1047,36 +1148,36 @@ void SftpWindow::showContextMenu(const QPoint& globalPos)
     if (row < 0) {
         return;
     }
-    m_table->selectRow(row);
-
     auto* item = itemAtRow(row);
     if (!item) {
         return;
     }
+    if (!item->isSelected()) {
+        m_table->selectRow(row); // otherwise keep a multi-selection
+    }
     const bool isParent = item->data(Qt::UserRole + 2).toBool();
-    const bool isDir = item->data(Qt::UserRole).toBool();
+    const bool isDir = opensAsDir(item);
+    // By name, not row: the listing may be refreshed while the menu is open.
+    const QString name = item->text();
+    const QString remote = joinRemote(name);
 
     auto* menu = new QMenu(this);
     menu->setObjectName(QStringLiteral("sftpContextMenu"));
     if (!isParent) {
         if (isDir) {
             auto* open = menu->addAction(QStringLiteral("Open"));
-            connect(open, &QAction::triggered, this, [this, row]() {
-                auto* it = itemAtRow(row);
-                if (!it || m_browseBusy) {
+            connect(open, &QAction::triggered, this, [this, remote]() {
+                if (m_browseBusy) {
                     return;
                 }
                 setBrowseBusy(true);
                 QMetaObject::invokeMethod(m_client, "listDirectory", Qt::QueuedConnection,
-                                          Q_ARG(QString, joinRemote(it->text())));
+                                          Q_ARG(QString, remote));
             });
         } else {
             auto* view = menu->addAction(QStringLiteral("Open / View"));
-            connect(view, &QAction::triggered, this, [this, row]() {
-                auto* it = itemAtRow(row);
-                if (it) {
-                    editRemoteFile(joinRemote(it->text()), it->text());
-                }
+            connect(view, &QAction::triggered, this, [this, remote, name]() {
+                editRemoteFile(remote, name);
             });
         }
         auto* download = menu->addAction(QStringLiteral("Download"));
@@ -1121,18 +1222,14 @@ void SftpWindow::renameSelected()
     if (!ok || newName.trimmed().isEmpty() || newName.trimmed() == oldName) {
         return;
     }
-    const bool edited = m_editedFiles.contains(joinRemote(oldName));
+    if (m_browseBusy) {
+        return;
+    }
+    m_renameFrom = joinRemote(oldName);
+    m_renameTo = joinRemote(newName.trimmed());
     setBrowseBusy(true);
     QMetaObject::invokeMethod(m_client, "renamePath", Qt::QueuedConnection,
-                              Q_ARG(QString, joinRemote(oldName)),
-                              Q_ARG(QString, joinRemote(newName.trimmed())));
-    // If the renamed file was being auto-edited, keep tracking it under the new path.
-    if (edited) {
-        const EditedRemoteFile prev = m_editedFiles.take(joinRemote(oldName));
-        EditedRemoteFile updated = prev;
-        updated.remotePath = joinRemote(newName.trimmed());
-        m_editedFiles.insert(updated.remotePath, updated);
-    }
+                              Q_ARG(QString, m_renameFrom), Q_ARG(QString, m_renameTo));
 }
 
 void SftpWindow::editRemoteFile(const QString& remotePath, const QString& fileName)
@@ -1148,19 +1245,38 @@ void SftpWindow::editRemoteFile(const QString& remotePath, const QString& fileNa
     if (m_editedFiles.contains(remotePath)) {
         // Already open for editing — re-open the local copy.
         const EditedRemoteFile e = m_editedFiles.value(remotePath);
-        QDesktopServices::openUrl(QUrl::fromLocalFile(e.localPath));
-        m_status->setText(QStringLiteral("re-opened %1 (auto-sync active)").arg(remotePath));
-        return;
+        if (QFileInfo::exists(e.localPath)) {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(e.localPath));
+            m_status->setText(QStringLiteral("re-opened %1 (auto-sync active)").arg(remotePath));
+            return;
+        }
+        stopWatchingEditedFile(remotePath); // local copy deleted: fetch it again
     }
 
-    const QString tempBase =
-        QStandardPaths::writableLocation(QStandardPaths::TempLocation);
-    const QString localPath =
-        tempBase + QLatin1Char('/') + QStringLiteral("clientosh-edit-")
-        + QString::number(QCoreApplication::applicationPid()) + QLatin1Char('-')
-        + fileName;
+    // One folder per file: equal names from different directories or servers must not
+    // share a local copy.
+    const QString tempDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+        + QStringLiteral("/clientosh-edit-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    if (!QDir().mkpath(tempDir)) {
+        m_status->setText(QStringLiteral("cannot create temporary folder"));
+        return;
+    }
+#ifndef Q_OS_WIN
+    QFile::setPermissions(tempDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner
+                                       | QFileDevice::ExeOwner);
+#endif
+    QString localName = fileName;
+    if (!isSafeLocalFileName(localName)) {
+        for (QChar& ch : localName) {
+            if (ch == QLatin1Char('/') || ch == QLatin1Char('\\') || ch == QLatin1Char(':')
+                || ch.isNull()) {
+                ch = QLatin1Char('_');
+            }
+        }
+        localName.prepend(QStringLiteral("file-"));
+    }
+    const QString localPath = tempDir + QLatin1Char('/') + localName;
 
-    QFile::remove(localPath); // ensure a clean download target
     m_status->setText(QStringLiteral("downloading %1 for editing…").arg(remotePath));
     m_pendingEditDownload = true;
     m_pendingEditRemote = remotePath;
@@ -1179,12 +1295,11 @@ void SftpWindow::editRemoteFile(const QString& remotePath, const QString& fileNa
 void SftpWindow::onDownloadedForEdit(bool ok, const QString& message, const QString& remotePath,
                                      const QString& localPath)
 {
-    m_progress->hide();
-    m_progress->setRange(0, 100);
-    m_progress->setValue(0);
+    // The edit itself counted as one item; the rest are transfers queued meanwhile.
     m_doneItems = 0;
-    m_queuedItems = 0;
+    m_queuedItems = quint64(m_transferQueue.size());
     if (!ok) {
+        QDir(QFileInfo(localPath).absolutePath()).removeRecursively();
         m_status->setText(message);
         QMessageBox::warning(this, QStringLiteral("sftp"), message);
         return;
@@ -1211,25 +1326,29 @@ void SftpWindow::onDownloadedForEdit(bool ok, const QString& message, const QStr
 
 void SftpWindow::checkEditedFiles()
 {
+    // Editors that save by replacing the file make the watcher drop it; watch it again.
+    const QStringList watched = m_fileWatcher->files();
+    for (const EditedRemoteFile& file : std::as_const(m_editedFiles)) {
+        if (!watched.contains(file.localPath) && QFileInfo::exists(file.localPath)) {
+            m_fileWatcher->addPath(file.localPath);
+        }
+    }
     if (m_editedFiles.isEmpty() || !m_transferReady || m_transferInFlight
         || !m_transferQueue.isEmpty()) {
         return;
     }
-    for (auto it = m_editedFiles.begin(); it != m_editedFiles.end();) {
+    for (auto it = m_editedFiles.constBegin(); it != m_editedFiles.constEnd(); ++it) {
         const QString remotePath = it.key();
-        EditedRemoteFile& e = it.value();
+        const EditedRemoteFile& e = it.value();
         QFileInfo fi(e.localPath);
         if (!fi.exists()) {
-            // Local copy gone (app closed / user deleted) — stop tracking.
-            it = m_editedFiles.erase(it);
-            continue;
+            continue; // often just an editor in the middle of replacing the file
         }
         const QDateTime mtime = fi.lastModified();
         if (mtime == e.lastModified) {
-            ++it;
             continue;
         }
-        e.lastModified = mtime;
+        m_uploadingMtime = mtime; // becomes lastModified once the upload has succeeded
         const QString localPath = e.localPath;
         m_pendingEditUploads.push_back(remotePath);
         m_transferInFlight = true;
@@ -1237,7 +1356,6 @@ void SftpWindow::checkEditedFiles()
                                   Q_ARG(QString, localPath), Q_ARG(QString, remotePath));
         emit debugLog(QStringLiteral("edit: auto-uploading changed '%1'").arg(remotePath));
         m_status->setText(QStringLiteral("auto-uploading %1…").arg(remotePath));
-        ++it;
         // One auto-upload at a time on the transfer worker.
         break;
     }
@@ -1246,12 +1364,35 @@ void SftpWindow::checkEditedFiles()
 void SftpWindow::onEditedFileUploaded(bool ok, const QString& message, const QString& remotePath)
 {
     if (ok) {
+        const auto it = m_editedFiles.find(remotePath);
+        if (it != m_editedFiles.end()) {
+            it->lastModified = m_uploadingMtime;
+        }
         emit debugLog(QStringLiteral("edit: auto-upload complete '%1'").arg(remotePath));
         m_status->setText(QStringLiteral("auto-uploaded %1").arg(remotePath));
     } else {
         emit debugLog(QStringLiteral("edit: auto-upload FAILED '%1': %2").arg(remotePath, message));
         m_status->setText(QStringLiteral("auto-upload failed %1: %2").arg(remotePath, message));
     }
+}
+
+void SftpWindow::discardEditedCopy(const EditedRemoteFile& file)
+{
+    if (m_fileWatcher && m_fileWatcher->files().contains(file.localPath)) {
+        m_fileWatcher->removePath(file.localPath);
+    }
+    // Each copy has its own temporary folder, see editRemoteFile().
+    QFile::remove(file.localPath);
+    QDir().rmdir(QFileInfo(file.localPath).absolutePath());
+}
+
+void SftpWindow::resetProgressUi()
+{
+    m_progress->hide();
+    m_cancelBtn->hide();
+    m_progress->setRange(0, 100);
+    m_progress->setValue(0);
+    resetTransferSpeed();
 }
 
 void SftpWindow::stopWatchingEditedFile(const QString& remotePath)
@@ -1286,11 +1427,8 @@ bool SftpWindow::eventFilter(QObject* watched, QEvent* event)
             if (isTableViewport) {
                 // Record only if press is on a valid selectable row.
                 if (QTableWidgetItem* it = m_table->itemAt(me->pos())) {
-                    if (!it->data(Qt::UserRole + 2).toBool()) {
-                        m_dragPressValid = true;
-                    } else {
-                        m_dragPressValid = false;
-                    }
+                    it = m_table->item(it->row(), 0);
+                    m_dragPressValid = it && !it->data(kIsParentRole).toBool();
                 } else {
                     m_dragPressValid = false;
                 }
@@ -1335,7 +1473,7 @@ void SftpWindow::startDragWithSelection()
         QJsonObject o;
         o.insert(QStringLiteral("name"), name);
         o.insert(QStringLiteral("remote"), joinRemote(name));
-        o.insert(QStringLiteral("isDir"), item->data(Qt::UserRole).toBool());
+        o.insert(QStringLiteral("isDir"), opensAsDir(item));
         arr.append(o);
     }
     if (arr.isEmpty()) {
@@ -1366,7 +1504,9 @@ QString SftpWindow::dropDirForPos(const QPoint& windowPos) const
     const QPoint vpPos = vp->mapFrom(const_cast<SftpWindow*>(this), windowPos);
     if (vp->rect().contains(vpPos)) {
         if (QTableWidgetItem* it = m_table->itemAt(vpPos)) {
-            if (it->data(Qt::UserRole).toBool() && !it->data(Qt::UserRole + 2).toBool()) {
+            // Any column counts, but only the first one carries the entry's data.
+            it = m_table->item(it->row(), 0);
+            if (it && opensAsDir(it) && !it->data(Qt::UserRole + 2).toBool()) {
                 return joinRemote(it->text());
             }
         }
@@ -1415,10 +1555,9 @@ void SftpWindow::startCrossTransfer(const QVector<SftpCrossEntry>& entries,
             || msg.startsWith(QStringLiteral("cancelled"), Qt::CaseInsensitive);
         m_cancelling = false;
         cleanupXfer();
-        m_progress->hide();
-        m_cancelBtn->hide();
-        m_progress->setRange(0, 100);
-        m_progress->setValue(0);
+        if (!m_transferInFlight) {
+            resetProgressUi();
+        }
         setBrowseBusy(false);
         m_status->setText(wasCancelling ? QStringLiteral("transfers cancelled") : msg);
         if (!ok && !wasCancelling) {
@@ -1452,11 +1591,19 @@ void SftpWindow::cleanupXfer()
         m_xfer->requestCancel();
     }
     if (m_xferThread) {
-        m_xferThread->quit();
-        m_xferThread->wait(3000);
-        m_xferThread->deleteLater();
+        disconnect(m_xfer, nullptr, this, nullptr);
+        const QString staging = m_xferStagingRoot;
+        connect(m_xferThread, &QThread::finished, [staging]() {
+            if (!staging.isEmpty()) {
+                QDir(staging).removeRecursively();
+            }
+        });
+        const bool stopped = retireThread(m_xferThread);
         m_xferThread = nullptr;
         m_xfer = nullptr;
+        if (!stopped) {
+            m_xferStagingRoot.clear(); // still in use; removed when the thread ends
+        }
     }
     if (!m_xferStagingRoot.isEmpty()) {
         QDir d(m_xferStagingRoot);

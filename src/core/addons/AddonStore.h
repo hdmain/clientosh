@@ -23,6 +23,8 @@ public:
     /** Root directory: …/clientosh/addons */
     static QString addonsRoot();
     static QString addonDir(const QString& addonId);
+    /** Ids become folder names, so they must be plain names. */
+    static bool isValidId(const QString& addonId);
     /** Bundled packages next to the executable: …/addons-bundle */
     static QString bundledAddonsRoot();
 
@@ -43,6 +45,8 @@ public slots:
 signals:
     void catalogUpdated();
     void installProgress(const QString& addonId, qint64 received, qint64 total);
+    /** The addon's files are about to be replaced or deleted; deactivate it now. */
+    void aboutToChangeFiles(const QString& addonId);
     void installFinished(const QString& addonId, bool ok, const QString& error);
     void removeFinished(const QString& addonId, bool ok, const QString& error);
     void statusMessage(const QString& message);

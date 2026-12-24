@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "ui/HostKeyDialog.h"
 #include "DashboardPage.h"
 #include "PanelTypes.h"
 #include "PlatformFonts.h"
@@ -22,6 +23,7 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QMenu>
+#include <QPalette>
 #include <QMessageBox>
 #include <QPointer>
 #include <QProgressDialog>
@@ -89,7 +91,8 @@ MainWindow::MainWindow(QWidget* parent)
     m_addonContext.setInjectInput([this](const QByteArray& data) -> bool {
         const QString id = m_sessions ? m_sessions->activeId() : QString();
         TerminalWidget* term = findTerminal(id);
-        if (!term) {
+        const auto* live = m_sessions ? m_sessions->session(id) : nullptr;
+        if (!term || !live || !live->connected) {
             return false;
         }
         // Visually echo the command in the terminal buffer, then send to PTY.
@@ -108,6 +111,8 @@ MainWindow::MainWindow(QWidget* parent)
     m_addonContext.setBridgeChangedHandler([this](AiAgentBridge* bridge) {
         onAiAgentBridgeChanged(bridge);
     });
+
+    m_hostKeyPrompter = new HostKeyPrompter(this);
 
     m_dashboard = new DashboardPage(m_sessions);
     m_dashboard->bindAddonHostContext(&m_addonContext);
@@ -356,6 +361,18 @@ void MainWindow::applyAlwaysOnTop(bool on)
     }
 }
 
+MainWindow::~MainWindow()
+{
+    // First: the child widgets wait for threads that may be waiting for an answer.
+    delete m_hostKeyPrompter;
+    m_hostKeyPrompter = nullptr;
+
+    // Addons call back into m_addonContext, which is destroyed before child widgets.
+    if (m_dashboard) {
+        m_dashboard->shutdownAddons();
+    }
+}
+
 void MainWindow::onAiAgentBridgeChanged(AiAgentBridge* bridge)
 {
     if (m_aiBridge == bridge) {
@@ -367,7 +384,8 @@ void MainWindow::onAiAgentBridgeChanged(AiAgentBridge* bridge)
     setAiAgentPanelVisible(false);
     if (m_aiPanel) {
         m_bodyLay->removeWidget(m_aiPanel);
-        m_aiPanel->hide();
+        // Deleted now, not later: the plugin behind it is being shut down.
+        delete m_aiPanel;
         m_aiPanel = nullptr;
     }
     m_topNav->setAiAgentAvailable(false);
@@ -1050,6 +1068,30 @@ void MainWindow::applyTheme()
     };
 
     const Palette& p = AppSettings::isLightTheme() ? light : dark;
+
+    // Areas the stylesheet does not cover (scroll areas, dialogs) are painted from the
+    // palette, which otherwise follows the system theme instead of the app's.
+    {
+        const auto color = [](const char* hex) { return QColor(QLatin1String(hex)); };
+        QPalette pal = QApplication::palette();
+        pal.setColor(QPalette::Window, color(p.windowBg));
+        pal.setColor(QPalette::WindowText, color(p.text));
+        pal.setColor(QPalette::Base, color(p.surfaceBg));
+        pal.setColor(QPalette::AlternateBase, color(p.headerBg));
+        pal.setColor(QPalette::Text, color(p.text));
+        pal.setColor(QPalette::Button, color(p.buttonBg));
+        pal.setColor(QPalette::ButtonText, color(p.text));
+        pal.setColor(QPalette::BrightText, color(p.textBright));
+        pal.setColor(QPalette::ToolTipBase, color(p.surfaceBg));
+        pal.setColor(QPalette::ToolTipText, color(p.text));
+        pal.setColor(QPalette::PlaceholderText, color(p.textDim));
+        for (const auto role : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText}) {
+            pal.setColor(QPalette::Disabled, role, color(p.textDim));
+        }
+        if (pal != QApplication::palette()) {
+            QApplication::setPalette(pal);
+        }
+    }
 
     // Hardcoded monospace on chrome overwrote the UI font setting. When empty,
     // omit font-family so QApplication::font() (clientoshUiFont) applies.
