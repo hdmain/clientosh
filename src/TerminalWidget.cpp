@@ -3146,32 +3146,39 @@ void TerminalWidget::paintEvent(QPaintEvent*)
         termWidth -= m_vScroll->width();
     }
 
+    const QFontMetricsF glyphMetrics(f, this);
+
     for (int r = 0; r < m_rows; ++r) {
         const QVector<QColor> highlights = highlightColorsForRow(r);
 
+        // Backgrounds of the whole row first: a glyph may reach into the next cell,
+        // whose background would otherwise cover half of it.
         for (int c = 0; c < m_cols; ++c) {
             const Cell& cell = displayCell(r, c);
-            QColor fg = QColor::fromRgb(cell.fg);
-            QColor bg = QColor::fromRgb(cell.bg);
-            if (cell.inverse) {
-                qSwap(fg, bg);
+            const bool selected = isCellSelected(r, c);
+            QColor bg = QColor::fromRgb(cell.inverse ? cell.fg : cell.bg);
+            if (selected) {
+                bg = selBg;
             }
+            if (selected || bg != m_defaultBg) {
+                p.fillRect(QRect(c * cw, r * ch, cw, ch), bg);
+            }
+        }
+
+        for (int c = 0; c < m_cols; ++c) {
+            const Cell& cell = displayCell(r, c);
+            QColor fg = QColor::fromRgb(cell.inverse ? cell.bg : cell.fg);
 
             const bool highlighted = c < highlights.size() && highlights[c].isValid();
             if (highlighted) {
                 fg = highlights[c];
             }
 
-            const bool selected = isCellSelected(r, c);
-            if (selected) {
-                bg = selBg;
+            if (isCellSelected(r, c)) {
                 fg = selFg;
             }
 
             const QRect cellRect(c * cw, r * ch, cw, ch);
-            if (selected || bg != m_defaultBg) {
-                p.fillRect(cellRect, bg);
-            }
 
             // Wide-tail cells only contribute background (already filled above)
             if (cell.wideCont || cell.ch == 0) {
@@ -3185,12 +3192,36 @@ void TerminalWidget::paintEvent(QPaintEvent*)
                     p.setFont(f);
                     p.setPen(fg);
                     // Clip to full glyph width so emoji/CJK are not cut in half
-                    p.setClipRect(glyphRect, Qt::IntersectClip);
                     const QString text = cellText(cell);
                     const int x = glyphRect.x();
                     const int y = glyphRect.y() + baseline;
-                    p.drawText(x, y, text);
-                    if ((cell.bold || highlighted) && glyphCols == 1 && cell.marks.isEmpty()) {
+
+                    // Fallback fonts (emoji, symbols) ignore the cell size. Let a one-column
+                    // symbol such as U+26A0 use a blank cell after it, then shrink to fit.
+                    QRect room = glyphRect;
+                    qreal scale = 1.0;
+                    if (cell.ch >= 0x80) {
+                        const qreal advance = glyphMetrics.horizontalAdvance(text);
+                        if (glyphCols == 1 && advance > cw + 1 && c + 1 < m_cols
+                            && displayCell(r, c + 1).ch == U' ') {
+                            room.setWidth(2 * cw);
+                        }
+                        if (advance > room.width() + 1) {
+                            scale = room.width() / advance;
+                        }
+                    }
+                    p.setClipRect(room, Qt::IntersectClip);
+                    if (scale < 1.0) {
+                        p.save();
+                        p.setRenderHint(QPainter::SmoothPixmapTransform);
+                        p.translate(x, room.y() + ch / 2.0);
+                        p.scale(scale, scale);
+                        p.drawText(QPointF(0, baseline - ch / 2.0), text);
+                        p.restore();
+                    } else {
+                        p.drawText(x, y, text);
+                    }
+                    if (scale == 1.0 && (cell.bold || highlighted) && glyphCols == 1 && cell.marks.isEmpty()) {
                         p.drawText(x + 1, y, text);
                     }
                     p.setClipping(false);
