@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "updated": "2026-12-05",
+  "updated": "2026-12-26",
   "notes": "Official clientosh addon catalog. Artifact ABI must match clientoshAddonAbi() (qtX.Y-win64-mingw / qtX.Y-linux-x64 / qtX.Y-macos).",
   "addons": [
     {
@@ -20,8 +20,8 @@
         {
           "abi": "qt6.12-macos",
           "url": "https://raw.githubusercontent.com/hdmain/clientosh/main/addons/packages/ai-agent/qt6.12-macos/ai_agent.dylib",
-          "sha256": "6802457239b14695378ec8907d29ebdf5ee16f744770a057c0d54f4eea4ea348",
-          "size": 223696
+          "sha256": "7f10137238865c3c5bc887d30f0c5d6bba7d50931f782a1e3dc4bdd098fb8322",
+          "size": 225824
         },
         {
           "abi": "qt6.2-linux-x64",
@@ -32,14 +32,14 @@
         {
           "abi": "qt6.4-linux-x64",
           "url": "https://raw.githubusercontent.com/hdmain/clientosh/main/addons/packages/ai-agent/qt6.4-linux-x64/ai_agent.so",
-          "sha256": "da17c23a876d47cdebd8ff5354e5e1237daedce121a704c134cf30e79be169cc",
-          "size": 243200
+          "sha256": "229e62cdeda75ea54b2e2da7e286ab41cd6b7ab92b59210c13afe16d1e696028",
+          "size": 253128
         },
         {
           "abi": "qt6.9-win64-mingw",
           "url": "https://raw.githubusercontent.com/hdmain/clientosh/main/addons/packages/ai-agent/qt6.9-win64-mingw/ai_agent.dll",
-          "sha256": "2fee3267bf688d1c58d9ed46efd8111672ea7f7e69aa9c38553d6b43c0a50499",
-          "size": 294544
+          "sha256": "7ab1daed7e0109e05c9a4647694060cf0ef9507cc9790aeb1a4dddafd4cf18aa",
+          "size": 309625
         }
       ]
     }
