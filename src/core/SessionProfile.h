@@ -17,7 +17,10 @@ enum class ConnectionMode {
     Ssh = 0,     // interactive terminal + optional SFTP
     SftpOnly = 1, // open SFTP file manager only
     Telnet = 2,   // raw telnet terminal (no SFTP)
-    Serial = 3    // local serial/COM terminal
+    Serial = 3,   // local serial/COM terminal
+    // This computer. Opened directly, never saved as a profile or synced:
+    LocalShell = 4, // host = path of the shell
+    LocalFiles = 5  // host = folder to show
 };
 
 enum class AuthMethod {
@@ -141,10 +144,14 @@ struct SessionProfile {
 
     bool isSerial() const { return connectionMode == ConnectionMode::Serial; }
 
+    bool isLocalShell() const { return connectionMode == ConnectionMode::LocalShell; }
+    bool isLocalFiles() const { return connectionMode == ConnectionMode::LocalFiles; }
+    bool isLocal() const { return isLocalShell() || isLocalFiles(); }
+
     bool isTerminal() const
     {
         return connectionMode == ConnectionMode::Ssh || connectionMode == ConnectionMode::Telnet
-            || connectionMode == ConnectionMode::Serial;
+            || connectionMode == ConnectionMode::Serial || isLocalShell();
     }
 
     QString connectionTypeLabel() const
@@ -157,6 +164,9 @@ struct SessionProfile {
         }
         if (isSerial()) {
             return QStringLiteral("Serial");
+        }
+        if (isLocal()) {
+            return QStringLiteral("Local");
         }
         return QStringLiteral("SSH");
     }
@@ -175,6 +185,9 @@ struct SessionProfile {
 
     QString endpoint() const
     {
+        if (isLocal()) {
+            return host;
+        }
         if (isSerial()) {
             return QStringLiteral("%1 @ %2 baud").arg(host).arg(serialBaudRate);
         }

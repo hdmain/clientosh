@@ -45,6 +45,8 @@ signals:
     void reconnectPanelRequested(const PanelRef& ref);
     void duplicatePanelRequested(const PanelRef& ref);
     void sftpRequested();
+    /** Show the menu with local shells and local files. */
+    void localMenuRequested(const QPoint& globalPos);
     void xmodemRequested(const QString& sessionId);
     void alwaysOnTopToggled(bool on);
     void aiAgentToggled(bool open);
@@ -72,6 +74,7 @@ private:
     QWidget* m_tabsHost = nullptr;
     QToolButton* m_menuBtn = nullptr;
     QToolButton* m_newBtn = nullptr;
+    QToolButton* m_localBtn = nullptr;
     QToolButton* m_pinBtn = nullptr;
     QToolButton* m_aiAgentBtn = nullptr;
     QToolButton* m_sftpBtn = nullptr;

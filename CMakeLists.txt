@@ -190,6 +190,8 @@ add_executable(clientosh
     src/core/TelnetSession.cpp
     src/core/SerialSession.h
     src/core/SerialSession.cpp
+    src/core/LocalShellSession.h
+    src/core/LocalShellSession.cpp
     src/core/XmodemSender.h
     src/core/XmodemSender.cpp
     src/core/SessionProfile.h
@@ -197,6 +199,8 @@ add_executable(clientosh
     src/core/SessionManager.cpp
     src/core/SftpClient.h
     src/core/SftpClient.cpp
+    src/core/LocalFileClient.h
+    src/core/LocalFileClient.cpp
     src/core/SftpCrossTransfer.h
     src/core/SftpCrossTransfer.cpp
     src/core/ServerStatsClient.h
@@ -415,9 +419,53 @@ if(BUILD_TESTING)
     target_link_libraries(clientosh_host_key_test PRIVATE Qt6::Core)
     add_test(NAME host_key_store COMMAND clientosh_host_key_test)
 
+    add_executable(clientosh_local_shell_test
+        tests/LocalShellTest.cpp
+        src/core/LocalShellSession.h
+        src/core/LocalShellSession.cpp
+    )
+    target_include_directories(clientosh_local_shell_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    )
+    target_link_libraries(clientosh_local_shell_test PRIVATE Qt6::Core)
+    add_test(NAME local_shell COMMAND clientosh_local_shell_test)
+
+    add_executable(clientosh_local_files_test
+        tests/LocalFilesTest.cpp
+        src/core/LocalFileClient.h
+        src/core/LocalFileClient.cpp
+        src/core/SftpClient.h
+        src/core/SftpClient.cpp
+        src/core/NetworkProxyManager.h
+        src/core/NetworkProxyManager.cpp
+        src/core/HostKeyVerifier.h
+        src/core/HostKeyVerifier.cpp
+        src/core/HostKeyStore.cpp
+        src/core/VaultManager.cpp
+        src/core/CryptoEngine.cpp
+        src/core/KeyringAdapter.cpp
+    )
+    target_include_directories(clientosh_local_files_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    )
+    target_link_libraries(clientosh_local_files_test PRIVATE
+        Qt6::Gui Qt6::Network
+        ${CLIENTOSH_LIBSSH_TARGET}
+        ${CLIENTOSH_OPENSSL_TARGET}
+    )
+    if(APPLE)
+        target_link_libraries(clientosh_local_files_test PRIVATE
+            "-framework Security" "-framework IOKit" "-framework CoreFoundation")
+    elseif(WIN32)
+        target_link_libraries(clientosh_local_files_test PRIVATE ws2_32 advapi32)
+    endif()
+    add_test(NAME local_files COMMAND clientosh_local_files_test)
+
     # The tests rely on assert(), which Release builds would compile out.
     foreach(test_target clientosh_xmodem_sender_test clientosh_profile_auth_test
-            clientosh_vault_fallback_test clientosh_cli_launch_test clientosh_host_key_test)
+            clientosh_vault_fallback_test clientosh_cli_launch_test clientosh_host_key_test
+            clientosh_local_shell_test clientosh_local_files_test)
         target_compile_options(${test_target} PRIVATE
             $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
     endforeach()

@@ -128,6 +128,8 @@ TopNavBar::TopNavBar(SessionManager* sessions, SessionWorkspace* workspace, QWid
 
     m_menuBtn = makeNavIcon(QStringLiteral(":/icons/menu.svg"), QStringLiteral("dashboard"), this);
     m_newBtn = makeNavIcon(QStringLiteral(":/icons/plus.svg"), QStringLiteral("new session"), this);
+    m_localBtn = makeNavIcon(QStringLiteral(":/icons/terminal.svg"),
+                             QStringLiteral("local terminal and files"), this);
     m_sftpBtn = makeNavIcon(QStringLiteral(":/icons/folder.svg"),
                             QStringLiteral("open standalone sftp · duplicates active sftp"), this);
     m_xmodemBtn = makeNavIcon(QStringLiteral(":/icons/upload.svg"),
@@ -151,6 +153,7 @@ TopNavBar::TopNavBar(SessionManager* sessions, SessionWorkspace* workspace, QWid
 
     navLay->addWidget(m_menuBtn);
     navLay->addWidget(m_newBtn);
+    navLay->addWidget(m_localBtn);
     navLay->addSpacing(4);
     navLay->addWidget(m_tabsHost, 1);
     navLay->addWidget(m_stats, 0);
@@ -176,6 +179,9 @@ TopNavBar::TopNavBar(SessionManager* sessions, SessionWorkspace* workspace, QWid
 
     connect(m_menuBtn, &QToolButton::clicked, this, &TopNavBar::dashboardRequested);
     connect(m_newBtn, &QToolButton::clicked, this, &TopNavBar::newSessionRequested);
+    connect(m_localBtn, &QToolButton::clicked, this, [this]() {
+        emit localMenuRequested(m_localBtn->mapToGlobal(QPoint(0, m_localBtn->height())));
+    });
     connect(m_sftpBtn, &QToolButton::clicked, this, [this]() {
         emit sftpRequested();
     });
@@ -412,7 +418,7 @@ void TopNavBar::syncStatsProbe()
     const auto* live = m_sessions->session(id);
     const bool wantStats = AppSettings::showServerStats() && live && live->connected
                            && !live->profile.isTelnet() && !live->profile.isSerial()
-                           && !live->profile.isSftpOnly();
+                           && !live->profile.isSftpOnly() && !live->profile.isLocal();
 
     if (!wantStats) {
         if (!m_statsSessionId.isEmpty()) {
@@ -594,26 +600,30 @@ void TopNavBar::showPanelContextMenu(const PanelRef& ref, const QPoint& globalPo
         menu.addSeparator();
     }
 
-    auto* save = menu.addAction(QStringLiteral("Save connection profile"));
-    connect(save, &QAction::triggered, this, [this, ref]() {
-        emit savePanelRequested(ref);
-    });
-
     QString host;
     bool serial = false;
+    bool local = false;
     if (m_sessions) {
         if (const auto* live = m_sessions->session(ref.sessionId)) {
             host = live->profile.host.trimmed();
             serial = live->profile.isSerial();
+            local = live->profile.isLocal();
         }
     }
     if (host.isEmpty() && ref.kind == PanelKind::Sftp) {
         if (auto* sftp = qobject_cast<SftpWindow*>(m_workspace->sftpWidget(ref.sessionId))) {
             host = sftp->profile().host.trimmed();
             serial = sftp->profile().isSerial();
+            local = sftp->profile().isLocal();
         }
     }
-    if (!host.isEmpty()) {
+    if (!local) {
+        auto* save = menu.addAction(QStringLiteral("Save connection profile"));
+        connect(save, &QAction::triggered, this, [this, ref]() {
+            emit savePanelRequested(ref);
+        });
+    }
+    if (!host.isEmpty() && !local) {
         auto* copyHost = menu.addAction(serial ? QStringLiteral("Copy Port Name")
                                                : QStringLiteral("Copy Hostname"));
         connect(copyHost, &QAction::triggered, this, [host]() {

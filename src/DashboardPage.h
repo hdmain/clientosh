@@ -79,6 +79,10 @@ signals:
     void openSftpForSession(const QString& sessionId);
     void closeLiveSession(const QString& sessionId);
     void settingsApplied();
+    void localTerminalRequested();
+    void localFilesRequested();
+    /** Show the menu with local shells and local files. */
+    void localMenuRequested(const QPoint& globalPos);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;

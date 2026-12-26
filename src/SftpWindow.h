@@ -35,6 +35,7 @@ struct EditedRemoteFile {
     QDateTime lastModified;
 };
 
+/** File manager for a server over SFTP or, with a LocalFiles profile, for this computer. */
 class SftpWindow : public QWidget
 {
     Q_OBJECT
@@ -69,6 +70,12 @@ private:
     void uploadLocalPaths(const QStringList& paths);
     void uploadLocalPathsTo(const QStringList& paths, const QString& remoteDir);
     void createFolder();
+    /** Local files only: pick the folder to show in the system dialog. */
+    void chooseFolder();
+    /** Asks before local entries are replaced. @return the names that may be written. */
+    QStringList confirmReplace(const QStringList& names, const QString& localDir);
+    SftpClient* makeClient() const;
+    QString dialogTitle() const;
     void deleteSelected();
     void renameSelected();
     void showContextMenu(const QPoint& globalPos);
@@ -96,6 +103,7 @@ private:
 
     QString m_sessionId;
     SessionProfile m_profile;
+    const bool m_local; // shows a folder of this computer instead of a server
     QString m_cwd;
     QVector<SftpEntry> m_entries;
     bool m_hideDotfiles = true;

@@ -646,6 +646,25 @@ DashboardPage::DashboardPage(SessionManager* sessions, QWidget* parent)
     m_activeBadge->hide();
     sideLay->addWidget(m_activeBadge);
 
+    // These open a tab right away, they are not pages of the dashboard.
+    auto* localTerminal = makeSidebarNav(QStringLiteral(":/icons/terminal.svg"),
+                                         QStringLiteral("Local terminal"), m_sidebar);
+    localTerminal->setCheckable(false);
+    localTerminal->setToolTip(QStringLiteral("open a shell on this computer · right-click to choose which"));
+    localTerminal->setContextMenuPolicy(Qt::CustomContextMenu);
+    auto* localFiles = makeSidebarNav(QStringLiteral(":/icons/folder.svg"),
+                                      QStringLiteral("Local files"), m_sidebar);
+    localFiles->setCheckable(false);
+    localFiles->setToolTip(QStringLiteral("browse folders on this computer"));
+    sideLay->addWidget(localTerminal);
+    sideLay->addWidget(localFiles);
+    connect(localTerminal, &QToolButton::clicked, this, &DashboardPage::localTerminalRequested);
+    connect(localFiles, &QToolButton::clicked, this, &DashboardPage::localFilesRequested);
+    connect(localTerminal, &QWidget::customContextMenuRequested, this,
+            [this, localTerminal](const QPoint& pos) {
+                emit localMenuRequested(localTerminal->mapToGlobal(pos));
+            });
+
     sideLay->addSpacing(6);
     auto* sideRule = new QFrame(m_sidebar);
     sideRule->setObjectName(QStringLiteral("sideRule"));
@@ -4201,7 +4220,7 @@ bool DashboardPage::isProfileSaved(const SessionProfile& profile) const
 
 void DashboardPage::saveSessionProfile(const SessionProfile& profile)
 {
-    if (profile.host.trimmed().isEmpty()) {
+    if (profile.host.trimmed().isEmpty() || profile.isLocal()) {
         return;
     }
     if (isProfileSaved(profile)) {
@@ -4252,11 +4271,13 @@ void DashboardPage::showLiveSessionContextMenu(const QPoint& globalPos, const QS
     connect(focus, &QAction::triggered, this, [this, sessionId]() {
         emit openLiveSession(sessionId);
     });
-    auto* save = menu.addAction(QStringLiteral("Save connection profile"));
-    save->setEnabled(!isProfileSaved(live->profile));
-    connect(save, &QAction::triggered, this, [this, sessionId]() {
-        saveLiveSession(sessionId);
-    });
+    if (!live->profile.isLocal()) {
+        auto* save = menu.addAction(QStringLiteral("Save connection profile"));
+        save->setEnabled(!isProfileSaved(live->profile));
+        connect(save, &QAction::triggered, this, [this, sessionId]() {
+            saveLiveSession(sessionId);
+        });
+    }
     menu.exec(globalPos);
 }
 
@@ -4310,7 +4331,7 @@ void DashboardPage::rebuildSavedList()
         }
     }
     const auto authLabel = [&storedKeyNames](const SessionProfile& profile) {
-        if (profile.isSerial()) return QStringLiteral("—");
+        if (profile.isSerial() || profile.isLocal()) return QStringLiteral("—");
         if (profile.isTelnet()) return QStringLiteral("Password / prompt");
         switch (profile.authMethod) {
         case AuthMethod::SshAgent:
@@ -4360,6 +4381,9 @@ void DashboardPage::rebuildSavedList()
             child->setText(2, authLabel(live->profile));
             child->setText(3, live->profile.systemLabel());
             applyEntryStyle(child);
+            if (live->profile.isLocal()) {
+                continue; // nothing to save
+            }
 
             auto* save = makeRowAction(QStringLiteral(":/icons/plus.svg"),
                                        QStringLiteral("save connection profile"), m_savedTree);

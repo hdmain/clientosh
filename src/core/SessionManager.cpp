@@ -44,6 +44,11 @@ SessionManager::~SessionManager()
         serial->wait(3000);
         delete serial;
     }
+    const QVector<LocalShellSession*> retiringLocal = m_retiringLocal;
+    m_retiringLocal.clear();
+    for (LocalShellSession* local : retiringLocal) {
+        delete local; // stops the shell and waits for it
+    }
 }
 
 QString SessionManager::connectedLabel(const SessionProfile& profile)
@@ -56,6 +61,9 @@ QString SessionManager::connectedLabel(const SessionProfile& profile)
     }
     if (profile.isSerial()) {
         return QStringLiteral("connected · Serial");
+    }
+    if (profile.isLocalShell()) {
+        return QStringLiteral("running · Local");
     }
     return QStringLiteral("connected · SSH");
 }
@@ -96,7 +104,10 @@ QString SessionManager::createSession(const SessionProfile& profile)
     live->profile = profile;
     live->status = QStringLiteral("preparing…");
 
-    if (profile.isSerial()) {
+    if (profile.isLocalShell()) {
+        live->local = new LocalShellSession(this);
+        wireLocalSession(live);
+    } else if (profile.isSerial()) {
         live->serial = new SerialSession(this);
         wireSerialSession(live);
     } else if (profile.isTelnet()) {
@@ -127,6 +138,12 @@ void SessionManager::connectSession(const QString& id, int cols, int rows)
 
     live->status = QStringLiteral("connecting...");
     emit sessionStatusChanged(id, live->status);
+
+    if (live->local) {
+        live->local->resizePty(cols, rows);
+        live->local->connectTo(live->profile.host);
+        return;
+    }
 
     if (live->serial) {
         live->serial->connectTo(live->profile);
@@ -341,6 +358,48 @@ void SessionManager::wireSerialSession(LiveSession* live)
             });
 }
 
+void SessionManager::wireLocalSession(LiveSession* live)
+{
+    const QString id = live->id;
+    connect(live->local, &LocalShellSession::connected, this, [this, id]() {
+        if (auto* s = session(id)) {
+            s->connected = true;
+            s->status = connectedLabel(s->profile);
+            emit sessionConnectionChanged(id, true);
+            emit sessionStatusChanged(id, s->status);
+        }
+    });
+    connect(live->local, &LocalShellSession::disconnected, this, [this, id]() {
+        if (auto* s = session(id)) {
+            s->connected = false;
+            s->status = QStringLiteral("closed");
+            emit sessionConnectionChanged(id, false);
+            emit sessionStatusChanged(id, s->status);
+            emit sessionDataReceived(id, QByteArray("\r\n[shell closed]\r\n"));
+        }
+    });
+    connect(live->local, &LocalShellSession::dataReceived, this, [this, id](const QByteArray& data) {
+        if (session(id)) emit sessionDataReceived(id, data);
+    });
+    connect(live->local, &LocalShellSession::errorOccurred, this, [this, id](const QString& message) {
+        if (auto* s = session(id)) {
+            s->connected = false;
+            s->status = message;
+            emit sessionConnectionChanged(id, false);
+            emit sessionStatusChanged(id, message);
+            emit sessionError(id, message);
+            emit sessionDataReceived(id, (QStringLiteral("\r\n[error] ") + message
+                                          + QStringLiteral("\r\n")).toUtf8());
+        }
+    });
+    connect(live->local, &LocalShellSession::statusChanged, this, [this, id](const QString& status) {
+        if (auto* s = session(id)) {
+            s->status = status;
+            emit sessionStatusChanged(id, status);
+        }
+    });
+}
+
 void SessionManager::retireSsh(SshSession* ssh)
 {
     if (!ssh) {
@@ -402,6 +461,23 @@ void SessionManager::retireSerial(SerialSession* serial)
     serial->disconnectFromHost();
 }
 
+void SessionManager::retireLocal(LocalShellSession* local)
+{
+    if (!local) return;
+    QObject::disconnect(local, nullptr, this, nullptr);
+    local->setParent(nullptr);
+    if (!local->isRunning()) {
+        local->deleteLater();
+        return;
+    }
+    m_retiringLocal.push_back(local);
+    connect(local, &QThread::finished, this, [this, local]() {
+        m_retiringLocal.removeAll(local);
+        local->deleteLater();
+    });
+    local->disconnectFromHost();
+}
+
 void SessionManager::closeSession(const QString& id)
 {
     LiveSession* live = m_sessions.take(id);
@@ -414,9 +490,11 @@ void SessionManager::closeSession(const QString& id)
     retireSsh(live->ssh);
     retireTelnet(live->telnet);
     retireSerial(live->serial);
+    retireLocal(live->local);
     live->ssh = nullptr;
     live->telnet = nullptr;
     live->serial = nullptr;
+    live->local = nullptr;
     delete live;
 
     if (m_activeId == id) {
@@ -441,6 +519,9 @@ void SessionManager::disconnectSession(const QString& id)
         if (s->serial) {
             s->serial->disconnectFromHost();
         }
+        if (s->local) {
+            s->local->disconnectFromHost();
+        }
     }
 }
 
@@ -453,6 +534,8 @@ void SessionManager::sendData(const QString& id, const QByteArray& data)
             s->telnet->sendData(data);
         } else if (s->serial) {
             s->serial->sendData(data);
+        } else if (s->local) {
+            s->local->sendData(data);
         }
     }
 }
@@ -475,6 +558,8 @@ void SessionManager::resizePty(const QString& id, int cols, int rows)
             s->ssh->resizePty(cols, rows);
         } else if (s->telnet) {
             s->telnet->resizePty(cols, rows);
+        } else if (s->local) {
+            s->local->resizePty(cols, rows);
         }
     }
 }

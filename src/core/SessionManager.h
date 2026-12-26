@@ -4,6 +4,7 @@
 #include "SshSession.h"
 #include "TelnetSession.h"
 #include "SerialSession.h"
+#include "LocalShellSession.h"
 
 #include <QObject>
 #include <QHash>
@@ -24,6 +25,7 @@ public:
         SshSession* ssh = nullptr;
         TelnetSession* telnet = nullptr;
         SerialSession* serial = nullptr;
+        LocalShellSession* local = nullptr;
         QString status = QStringLiteral("idle");
         bool connected = false;
 
@@ -79,9 +81,11 @@ private:
     void wireSshSession(LiveSession* live);
     void wireTelnetSession(LiveSession* live);
     void wireSerialSession(LiveSession* live);
+    void wireLocalSession(LiveSession* live);
     void retireSsh(SshSession* ssh);
     void retireTelnet(TelnetSession* telnet);
     void retireSerial(SerialSession* serial);
+    void retireLocal(LocalShellSession* local);
 
     QHash<QString, LiveSession*> m_sessions;
     QHash<QString, bool> m_detached;
@@ -90,4 +94,5 @@ private:
     QVector<SshSession*> m_retiringSsh;
     QVector<TelnetSession*> m_retiringTelnet;
     QVector<SerialSession*> m_retiringSerial;
+    QVector<LocalShellSession*> m_retiringLocal;
 };

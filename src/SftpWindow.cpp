@@ -1,5 +1,6 @@
 #include "SftpWindow.h"
 #include "core/AppSettings.h"
+#include "core/LocalFileClient.h"
 #include "core/SafeFileName.h"
 
 #include <QAbstractItemView>
@@ -31,6 +32,7 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QProgressBar>
+#include <QPushButton>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTableWidget>
@@ -173,12 +175,14 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
     : QWidget(parent)
     , m_sessionId(sessionId)
     , m_profile(profile)
+    , m_local(profile.isLocalFiles())
 {
     setObjectName(QStringLiteral("sftpWindow"));
     m_hideDotfiles = AppSettings::hideDotfiles();
     // When embedded in a split pane, stay a child widget (no OS window).
     if (!parent) {
-        setWindowTitle(QStringLiteral("sftp · %1").arg(profile.displayTitle()));
+        setWindowTitle(m_local ? profile.displayTitle()
+                               : QStringLiteral("sftp · %1").arg(profile.displayTitle()));
         setWindowIcon(QIcon(QStringLiteral(":/icons/folder.svg")));
         resize(780, 520);
         setMinimumSize(520, 360);
@@ -198,7 +202,8 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
     navLay->setContentsMargins(6, 2, 6, 2);
     navLay->setSpacing(4);
 
-    m_title = new QLabel(QStringLiteral("sftp · %1").arg(profile.displayTitle()), nav);
+    m_title = new QLabel(m_local ? profile.displayTitle()
+                                 : QStringLiteral("sftp · %1").arg(profile.displayTitle()), nav);
     m_title->setObjectName(QStringLiteral("statusLabel"));
 
     m_upBtn = makeSftpBtn(QStringLiteral(":/icons/up.svg"), QStringLiteral("parent directory"), nav);
@@ -212,6 +217,11 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
     m_dotfilesBtn->setCheckable(true);
 
     navLay->addWidget(m_title, 1);
+    if (m_local) {
+        m_uploadBtn->setToolTip(QStringLiteral("copy files into this folder"));
+        m_downloadBtn->setToolTip(QStringLiteral("copy selected to another folder"));
+        m_deleteBtn->setToolTip(QStringLiteral("move selected to trash"));
+    }
     navLay->addWidget(m_upBtn);
     navLay->addWidget(m_refreshBtn);
     navLay->addWidget(m_uploadBtn);
@@ -231,6 +241,13 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
     m_pathEdit->setObjectName(QStringLiteral("dashSearch"));
     pathLay->addWidget(pathLab);
     pathLay->addWidget(m_pathEdit, 1);
+    if (m_local) {
+        auto* browse = new QPushButton(QStringLiteral("Browse…"), pathBar);
+        browse->setObjectName(QStringLiteral("dashButton"));
+        browse->setToolTip(QStringLiteral("open another folder"));
+        connect(browse, &QPushButton::clicked, this, &SftpWindow::chooseFolder);
+        pathLay->addWidget(browse);
+    }
 
     m_table = new QTableWidget(0, 3, this);
     m_table->setObjectName(QStringLiteral("dashTable"));
@@ -295,7 +312,7 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
     m_table->installEventFilter(this);
 
     m_thread = new QThread(this);
-    m_client = new SftpClient;
+    m_client = makeClient();
     m_client->moveToThread(m_thread);
     connect(m_thread, &QThread::finished, m_client, &QObject::deleteLater);
 
@@ -316,6 +333,9 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
             [this](const QString& path, const QVector<SftpEntry>& entries) {
                 m_cwd = path;
                 m_pathEdit->setText(path);
+                if (m_local) {
+                    m_profile.host = path; // a duplicated view opens the same folder
+                }
                 m_entries = entries;
                 populateTable();
                 setBrowseBusy(false);
@@ -329,7 +349,7 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
     connect(m_client, &SftpClient::errorOccurred, this, [this](const QString& e) {
         m_status->setText(e);
         setBrowseBusy(false);
-        QMessageBox::warning(this, QStringLiteral("sftp"), e);
+        QMessageBox::warning(this, dialogTitle(), e);
     });
     connect(m_client, &SftpClient::operationFinished, this, [this](bool ok, const QString& msg) {
         if (m_pendingDeletes > 0) {
@@ -348,7 +368,7 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
                 if (errors.size() > 10) {
                     text += QStringLiteral("\n… and %1 more").arg(errors.size() - 10);
                 }
-                QMessageBox::warning(this, QStringLiteral("sftp"), text);
+                QMessageBox::warning(this, dialogTitle(), text);
             }
             return;
         }
@@ -367,7 +387,7 @@ SftpWindow::SftpWindow(const QString& sessionId, const SessionProfile& profile, 
         if (ok) {
             refresh();
         } else {
-            QMessageBox::warning(this, QStringLiteral("sftp"), msg);
+            QMessageBox::warning(this, dialogTitle(), msg);
         }
     });
     connect(m_client, &SftpClient::debugLog, this, [this](const QString& line) {
@@ -461,6 +481,49 @@ SftpWindow::~SftpWindow()
             retireThread(thread);
         }
     }
+}
+
+SftpClient* SftpWindow::makeClient() const
+{
+    return m_local ? new LocalFileClient : new SftpClient;
+}
+
+QString SftpWindow::dialogTitle() const
+{
+    return m_local ? QStringLiteral("local files") : QStringLiteral("sftp");
+}
+
+void SftpWindow::chooseFolder()
+{
+    if (m_browseBusy) {
+        return;
+    }
+    const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Open folder"), m_cwd);
+    if (dir.isEmpty() || m_browseBusy) {
+        return;
+    }
+    setBrowseBusy(true);
+    QMetaObject::invokeMethod(m_client, "listDirectory", Qt::QueuedConnection, Q_ARG(QString, dir));
+}
+
+QStringList SftpWindow::confirmReplace(const QStringList& names, const QString& localDir)
+{
+    const QDir dir(LocalFileClient::resolve(localDir));
+    QStringList fresh;
+    QStringList existing;
+    for (const QString& name : names) {
+        (QFileInfo::exists(dir.filePath(name)) ? existing : fresh).push_back(name);
+    }
+    if (existing.isEmpty()
+        || QMessageBox::question(this, dialogTitle(),
+                                 QStringLiteral("Replace %1 existing item(s) in %2?\n%3")
+                                     .arg(QString::number(existing.size()),
+                                          QDir::toNativeSeparators(dir.path()),
+                                          existing.mid(0, 10).join(QLatin1Char('\n'))))
+            == QMessageBox::Yes) {
+        return names;
+    }
+    return fresh;
 }
 
 void SftpWindow::closeEvent(QCloseEvent* event)
@@ -563,7 +626,7 @@ void SftpWindow::ensureTransferClient()
     }
 
     m_transferThread = new QThread(this);
-    m_transferClient = new SftpClient;
+    m_transferClient = makeClient();
     m_transferClient->moveToThread(m_transferThread);
     connect(m_transferThread, &QThread::finished, m_transferClient, &QObject::deleteLater);
 
@@ -649,7 +712,7 @@ void SftpWindow::ensureTransferClient()
                         m_status->setText(msg);
                         if (!wasCancelling
                             && !msg.startsWith(QStringLiteral("cancelled"), Qt::CaseInsensitive)) {
-                            QMessageBox::warning(this, QStringLiteral("sftp"), msg);
+                            QMessageBox::warning(this, dialogTitle(), msg);
                         }
                     } else if (m_queuedItems > 1) {
                         m_status->setText(QStringLiteral("%1/%2 transferred")
@@ -677,7 +740,7 @@ void SftpWindow::ensureTransferClient()
                     if (!ok && !wasCancelling
                         && !msg.startsWith(QStringLiteral("cancelled"), Qt::CaseInsensitive)) {
                         m_status->setText(msg);
-                        QMessageBox::warning(this, QStringLiteral("sftp"), msg);
+                        QMessageBox::warning(this, dialogTitle(), msg);
                     }
                     pumpQueue();
                 }
@@ -769,7 +832,7 @@ void SftpWindow::populateTable()
         if (e.name == QLatin1String(".") || e.name == QLatin1String("..")) {
             continue;
         }
-        if (m_hideDotfiles && isDotfile(e.name)) {
+        if (m_hideDotfiles && (e.hidden || isDotfile(e.name))) {
             ++hidden;
             continue;
         }
@@ -794,7 +857,7 @@ void SftpWindow::populateTable()
 
     const int listed = m_table->rowCount() - (atRoot ? 0 : 1);
     if (hidden > 0 && m_hideDotfiles) {
-        m_status->setText(QStringLiteral("%1 items · %2 hidden dotfiles").arg(listed).arg(hidden));
+        m_status->setText(QStringLiteral("%1 items · %2 hidden").arg(listed).arg(hidden));
     } else {
         m_status->setText(QStringLiteral("%1 items").arg(listed));
     }
@@ -802,14 +865,17 @@ void SftpWindow::populateTable()
 
 QString SftpWindow::joinRemote(const QString& name) const
 {
-    if (m_cwd == QLatin1String("/")) {
-        return QStringLiteral("/") + name;
+    if (m_cwd.endsWith(QLatin1Char('/'))) { // "/", or "C:/" on this computer
+        return m_cwd + name;
     }
     return m_cwd + QLatin1Char('/') + name;
 }
 
 QString SftpWindow::parentPath(const QString& path) const
 {
+    if (m_local) {
+        return LocalFileClient::parentPath(path);
+    }
     QString p = path;
     if (p.size() > 1 && p.endsWith(QLatin1Char('/'))) {
         p.chop(1);
@@ -889,13 +955,25 @@ void SftpWindow::downloadSelected()
         if (item->data(Qt::UserRole + 2).toBool()) {
             continue; // skip parent ".."
         }
-        if (opensAsDir(item)) {
+        if (opensAsDir(item) && !m_local) {
             continue; // skip dirs for now
         }
         files.push_back(item->text());
     }
     if (files.isEmpty()) {
         m_status->setText(QStringLiteral("select one or more files (not folders)"));
+        return;
+    }
+
+    if (m_local) {
+        const QString destDir = QFileDialog::getExistingDirectory(this, QStringLiteral("Copy to"));
+        if (!destDir.isEmpty()) {
+            QStringList paths;
+            for (const QString& name : std::as_const(files)) {
+                paths.push_back(LocalFileClient::resolve(joinRemote(name)));
+            }
+            uploadLocalPathsTo(paths, destDir);
+        }
         return;
     }
 
@@ -978,8 +1056,19 @@ void SftpWindow::uploadLocalPaths(const QStringList& paths)
     uploadLocalPathsTo(paths, m_cwd);
 }
 
-void SftpWindow::uploadLocalPathsTo(const QStringList& paths, const QString& remoteDir)
+void SftpWindow::uploadLocalPathsTo(const QStringList& requested, const QString& remoteDir)
 {
+    QStringList paths = requested;
+    if (m_local && m_transferReady) {
+        QStringList names;
+        for (const QString& path : requested) {
+            names.push_back(QFileInfo(path).fileName());
+        }
+        const QStringList allowed = confirmReplace(names, remoteDir.isEmpty() ? m_cwd : remoteDir);
+        paths.removeIf([&allowed](const QString& path) {
+            return !allowed.contains(QFileInfo(path).fileName());
+        });
+    }
     if (!m_transferReady || paths.isEmpty()) {
         if (!m_transferReady) {
             m_status->setText(QStringLiteral("transfer session not ready yet"));
@@ -1108,15 +1197,16 @@ void SftpWindow::deleteSelected()
         m_status->setText(QStringLiteral("cannot delete parent directory"));
         return;
     }
+    const QString verb = m_local ? QStringLiteral("Move to trash:") : QStringLiteral("Delete");
     QString question;
     if (targets.size() == 1) {
-        question = QStringLiteral("Delete %1 “%2”?")
-                       .arg(targets.first().second ? QStringLiteral("folder") : QStringLiteral("file"),
+        question = QStringLiteral("%1 %2 “%3”?")
+                       .arg(verb, targets.first().second ? QStringLiteral("folder") : QStringLiteral("file"),
                             names.first());
     } else {
-        question = QStringLiteral("Delete %1 items?\n%2")
-                       .arg(targets.size())
-                       .arg(names.mid(0, 10).join(QLatin1Char('\n')));
+        question = QStringLiteral("%1 %2 items?\n%3")
+                       .arg(verb, QString::number(targets.size()),
+                            names.mid(0, 10).join(QLatin1Char('\n')));
         if (names.size() > 10) {
             question += QStringLiteral("\n… and %1 more").arg(names.size() - 10);
         }
@@ -1180,7 +1270,8 @@ void SftpWindow::showContextMenu(const QPoint& globalPos)
                 editRemoteFile(remote, name);
             });
         }
-        auto* download = menu->addAction(QStringLiteral("Download"));
+        auto* download = menu->addAction(m_local ? QStringLiteral("Copy to…")
+                                                 : QStringLiteral("Download"));
         connect(download, &QAction::triggered, this, &SftpWindow::downloadSelected);
 
         menu->addSeparator();
@@ -1188,7 +1279,8 @@ void SftpWindow::showContextMenu(const QPoint& globalPos)
         auto* rename = menu->addAction(QStringLiteral("Rename"));
         connect(rename, &QAction::triggered, this, &SftpWindow::renameSelected);
 
-        auto* del = menu->addAction(QStringLiteral("Delete"));
+        auto* del = menu->addAction(m_local ? QStringLiteral("Move to trash")
+                                            : QStringLiteral("Delete"));
         connect(del, &QAction::triggered, this, &SftpWindow::deleteSelected);
     }
     const bool hasAction = !menu->isEmpty();
@@ -1234,6 +1326,13 @@ void SftpWindow::renameSelected()
 
 void SftpWindow::editRemoteFile(const QString& remotePath, const QString& fileName)
 {
+    if (m_local) {
+        const QString path = LocalFileClient::resolve(remotePath);
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+            m_status->setText(QStringLiteral("no application can open %1").arg(fileName));
+        }
+        return;
+    }
     if (!m_transferReady) {
         m_status->setText(QStringLiteral("transfer session not ready yet"));
         return;
@@ -1301,7 +1400,7 @@ void SftpWindow::onDownloadedForEdit(bool ok, const QString& message, const QStr
     if (!ok) {
         QDir(QFileInfo(localPath).absolutePath()).removeRecursively();
         m_status->setText(message);
-        QMessageBox::warning(this, QStringLiteral("sftp"), message);
+        QMessageBox::warning(this, dialogTitle(), message);
         return;
     }
     QFileInfo fi(localPath);
@@ -1461,6 +1560,7 @@ void SftpWindow::startDragWithSelection()
         return;
     }
     QJsonArray arr;
+    QList<QUrl> urls;
     for (const QModelIndex& idx : rows) {
         auto* item = m_table->item(idx.row(), 0);
         if (!item) {
@@ -1475,6 +1575,7 @@ void SftpWindow::startDragWithSelection()
         o.insert(QStringLiteral("remote"), joinRemote(name));
         o.insert(QStringLiteral("isDir"), opensAsDir(item));
         arr.append(o);
+        urls.push_back(QUrl::fromLocalFile(LocalFileClient::resolve(joinRemote(name))));
     }
     if (arr.isEmpty()) {
         return;
@@ -1491,6 +1592,10 @@ void SftpWindow::startDragWithSelection()
     // Attach the source pane as QObject pointer in mime via property — not via
     // serialized bytes, so it never leaves this process.
     mime->setProperty("clientoshSourcePane", QVariant::fromValue<QObject*>(const_cast<SftpWindow*>(this)));
+
+    if (m_local) {
+        mime->setUrls(urls); // local files can be dropped into other applications too
+    }
 
     auto* drag = new QDrag(this);
     drag->setMimeData(mime);
@@ -1571,7 +1676,7 @@ void SftpWindow::startCrossTransfer(const QVector<SftpCrossEntry>& entries,
     m_cancelBtn->show();
     m_progress->setRange(0, 0);
     m_progress->setFormat(QStringLiteral("starting…"));
-    m_status->setText(QStringLiteral("starting server-to-server transfer…"));
+    m_status->setText(QStringLiteral("starting transfer…"));
 
     m_xferThread->start();
     // Capture by value — sourceProfile/destDir/entries live on the caller's stack.
@@ -1641,7 +1746,15 @@ void SftpWindow::dropEvent(QDropEvent* event)
         return;
     }
     const QMimeData* md = event->mimeData();
-    const QString dropDir = dropDirForPos(event->position().toPoint());
+    QString dropDir = dropDirForPos(event->position().toPoint());
+    if (m_local) {
+        dropDir = LocalFileClient::resolve(dropDir);
+        if (LocalFileClient::isDriveList(dropDir)) {
+            m_status->setText(QStringLiteral("open a drive or folder first"));
+            event->ignore();
+            return;
+        }
+    }
 
     if (md->hasFormat(QString::fromLatin1(kSftpMime))) {
         // Credentials are NOT serialized in QMimeData; we stored the source
@@ -1693,12 +1806,40 @@ void SftpWindow::dropEvent(QDropEvent* event)
             event->ignore();
             return;
         }
+        if (src.isLocalFiles()) {
+            QStringList paths;
+            for (const SftpCrossEntry& e : std::as_const(entries)) {
+                paths.push_back(LocalFileClient::resolve(e.remotePath));
+            }
+            event->acceptProposedAction();
+            // Not from inside the drag: this may ask before replacing files.
+            QTimer::singleShot(0, this, [this, paths, dropDir]() {
+                uploadLocalPathsTo(paths, dropDir);
+            });
+            return;
+        }
         if (src.host.trimmed().isEmpty() || src.user.trimmed().isEmpty()) {
             event->ignore();
             return;
         }
-        startCrossTransfer(entries, src, dropDir);
         event->acceptProposedAction();
+        if (!m_local) {
+            startCrossTransfer(entries, src, dropDir);
+            return;
+        }
+        QTimer::singleShot(0, this, [this, entries, src, dropDir]() mutable {
+            QStringList names;
+            for (const SftpCrossEntry& e : std::as_const(entries)) {
+                names.push_back(e.name);
+            }
+            const QStringList allowed = confirmReplace(names, dropDir);
+            entries.removeIf([&allowed](const SftpCrossEntry& e) {
+                return !allowed.contains(e.name);
+            });
+            if (!m_browseBusy) {
+                startCrossTransfer(entries, src, dropDir);
+            }
+        });
         return;
     }
 
@@ -1716,6 +1857,6 @@ void SftpWindow::dropEvent(QDropEvent* event)
     if (locals.isEmpty()) {
         return;
     }
-    uploadLocalPathsTo(locals, dropDir);
     event->acceptProposedAction();
+    QTimer::singleShot(0, this, [this, locals, dropDir]() { uploadLocalPathsTo(locals, dropDir); });
 }

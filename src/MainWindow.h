@@ -63,6 +63,11 @@ private:
     void openSftp(const QString& id);
     void openStandaloneSftp(const SessionProfile& profile);
     void openSftpFromSession(const QString& sessionId);
+    /** Shell on this computer; the default one when @p program is empty. */
+    void openLocalTerminal(const QString& program = {}, const QString& name = {});
+    /** File manager for this computer; starts in the home folder by default. */
+    void openLocalFiles(const QString& folder = {});
+    void showLocalMenu(const QPoint& globalPos);
     void createSftpPane(const QString& panelId, const SessionProfile& profile);
     void wireSessionTerminal(const QString& id, TerminalWidget* term);
     void startXmodemTransfer(const QString& id);

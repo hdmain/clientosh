@@ -73,7 +73,7 @@ MainWindow::MainWindow(QWidget* parent)
         if (id.isEmpty() || !m_sessions) {
             return;
         }
-        if (const auto* live = m_sessions->session(id)) {
+        if (const auto* live = m_sessions->session(id); live && !live->profile.isLocal()) {
             if (host) {
                 *host = live->profile.host;
             }
@@ -92,7 +92,9 @@ MainWindow::MainWindow(QWidget* parent)
         const QString id = m_sessions ? m_sessions->activeId() : QString();
         TerminalWidget* term = findTerminal(id);
         const auto* live = m_sessions ? m_sessions->session(id) : nullptr;
-        if (!term || !live || !live->connected) {
+        // The agent is meant for servers: it runs read-only commands without asking
+        // and sends their output to the model, which must not happen on this computer.
+        if (!term || !live || !live->connected || live->profile.isLocal()) {
             return false;
         }
         // Visually echo the command in the terminal buffer, then send to PTY.
@@ -103,7 +105,8 @@ MainWindow::MainWindow(QWidget* parent)
     m_addonContext.setCaptureTerminal([this](int maxLines) -> QString {
         const QString id = m_sessions ? m_sessions->activeId() : QString();
         TerminalWidget* term = findTerminal(id);
-        if (!term) {
+        const auto* live = m_sessions ? m_sessions->session(id) : nullptr;
+        if (!term || (live && live->profile.isLocal())) {
             return {};
         }
         return term->captureRecentText(maxLines);
@@ -125,6 +128,12 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_dashboard, &DashboardPage::openSftpForSession, this, &MainWindow::openSftpFromSession);
     connect(m_dashboard, &DashboardPage::openSftpForProfile, this, &MainWindow::openStandaloneSftp);
     connect(m_dashboard, &DashboardPage::closeLiveSession, this, &MainWindow::closeLiveSession);
+
+    connect(m_dashboard, &DashboardPage::localTerminalRequested, this,
+            [this]() { openLocalTerminal(); });
+    connect(m_dashboard, &DashboardPage::localFilesRequested, this, [this]() { openLocalFiles(); });
+    connect(m_dashboard, &DashboardPage::localMenuRequested, this, &MainWindow::showLocalMenu);
+    connect(m_topNav, &TopNavBar::localMenuRequested, this, &MainWindow::showLocalMenu);
 
     connect(m_dashboard, &DashboardPage::settingsApplied, this, [this]() {
         // Theme stylesheet first (may set font-family), then app font so size/family stick.
@@ -864,8 +873,57 @@ void MainWindow::openSftp(const QString& id)
     createSftpPane(id, live->profile);
 }
 
+void MainWindow::openLocalTerminal(const QString& program, const QString& name)
+{
+    SessionProfile profile;
+    profile.connectionMode = ConnectionMode::LocalShell;
+    profile.port = 0;
+    profile.host = program;
+    profile.name = name;
+    if (program.isEmpty()) {
+        const QVector<LocalShell> shells = LocalShellSession::availableShells();
+        if (shells.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("local terminal"),
+                                 QStringLiteral("No shell was found on this computer."));
+            return;
+        }
+        profile.host = shells.first().program;
+        profile.name = shells.first().name;
+    }
+    beginTerminalSession(profile, false);
+}
+
+void MainWindow::openLocalFiles(const QString& folder)
+{
+    SessionProfile profile;
+    profile.connectionMode = ConnectionMode::LocalFiles;
+    profile.port = 0;
+    profile.host = folder;
+    profile.name = QStringLiteral("Local files");
+    createSftpPane(QUuid::createUuid().toString(QUuid::WithoutBraces), profile);
+}
+
+void MainWindow::showLocalMenu(const QPoint& globalPos)
+{
+    QMenu menu(this);
+    const QVector<LocalShell> shells = LocalShellSession::availableShells();
+    for (const LocalShell& shell : shells) {
+        connect(menu.addAction(QIcon(QStringLiteral(":/icons/terminal.svg")), shell.name),
+                &QAction::triggered, this,
+                [this, shell]() { openLocalTerminal(shell.program, shell.name); });
+    }
+    menu.addSeparator();
+    connect(menu.addAction(QIcon(QStringLiteral(":/icons/folder.svg")), QStringLiteral("Local files")),
+            &QAction::triggered, this, [this]() { openLocalFiles(); });
+    menu.exec(globalPos);
+}
+
 void MainWindow::openStandaloneSftp(const SessionProfile& profile)
 {
+    if (profile.isLocalFiles()) {
+        openLocalFiles(profile.host);
+        return;
+    }
     if (profile.host.trimmed().isEmpty() || profile.user.trimmed().isEmpty()) {
         QMessageBox::information(this, QStringLiteral("sftp"),
                                  QStringLiteral("Profile needs a host and user to open SFTP."));
@@ -881,6 +939,10 @@ void MainWindow::openSftpFromSession(const QString& sessionId)
 {
     auto* live = m_sessions->session(sessionId);
     if (!live) {
+        return;
+    }
+    if (live->profile.isLocal()) {
+        openLocalFiles();
         return;
     }
     if (live->profile.isTelnet() || live->profile.isSerial()) {
@@ -919,7 +981,8 @@ void MainWindow::createSftpPane(const QString& panelId, const SessionProfile& pr
         m_topNav->refresh();
     });
 
-    const QString title = QStringLiteral("sftp · %1").arg(profile.displayTitle());
+    const QString title = profile.isLocalFiles()
+        ? profile.displayTitle() : QStringLiteral("sftp · %1").arg(profile.displayTitle());
     m_workspace->addSftp(panelId, pane, title);
     showWorkspace();
     m_topNav->refresh();

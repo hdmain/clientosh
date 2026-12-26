@@ -15,6 +15,7 @@ struct SftpEntry {
     bool isDir = false;
     bool isLink = false;
     bool linkToDir = false; // symlink whose target is a directory
+    bool hidden = false;    // hidden by a file attribute rather than by its name
     QString longName; // permissions-ish display
 };
 
@@ -30,15 +31,15 @@ public:
     ~SftpClient() override;
 
 public slots:
-    void connectHost(const SessionProfile& profile);
-    void disconnectHost();
-    void listDirectory(const QString& path);
-    void downloadFile(const QString& remotePath, const QString& localPath);
-    void uploadFile(const QString& localPath, const QString& remotePath);
-    void uploadPath(const QString& localPath, const QString& remotePath);
-    void makeDirectory(const QString& path);
-    void removePath(const QString& path, bool isDir);
-    void renamePath(const QString& from, const QString& to);
+    virtual void connectHost(const SessionProfile& profile);
+    virtual void disconnectHost();
+    virtual void listDirectory(const QString& path);
+    virtual void downloadFile(const QString& remotePath, const QString& localPath);
+    virtual void uploadFile(const QString& localPath, const QString& remotePath);
+    virtual void uploadPath(const QString& localPath, const QString& remotePath);
+    virtual void makeDirectory(const QString& path);
+    virtual void removePath(const QString& path, bool isDir);
+    virtual void renamePath(const QString& from, const QString& to);
     void setVerboseEnabled(bool enabled);
     /** Thread-safe — may be called from the UI thread during an active transfer. */
     void requestCancelTransfer();
@@ -57,6 +58,11 @@ signals:
     void statusChanged(const QString& status);
     void debugLog(const QString& message);
 
+protected:
+    bool isCancelled() const { return m_cancelRequested.loadRelaxed(); }
+    /** Forget an earlier cancel request, unless the owner is already going away. */
+    void beginTransfer() { m_cancelRequested.storeRelaxed(m_closing.loadRelaxed()); }
+
 private:
     bool ensureConnected(QString* errorOut);
     bool authenticate(const SessionProfile& profile, QString* errorOut);
@@ -67,7 +73,6 @@ private:
     bool ensureParentDirExists(const QString& remoteFilePath, void* sftp);
     void vlog(const QString& msg);
     QString sftpErrorString() const;
-    bool isCancelled() const { return m_cancelRequested.loadRelaxed(); }
 
     void* m_session = nullptr; // ssh_session
     void* m_sftp = nullptr;    // sftp_session

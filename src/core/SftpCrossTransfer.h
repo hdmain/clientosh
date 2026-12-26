@@ -17,6 +17,7 @@ struct SftpCrossEntry {
 Q_DECLARE_METATYPE(SftpCrossEntry)
 Q_DECLARE_METATYPE(QVector<SftpCrossEntry>)
 
+/** Copies between two servers, or from a server into a folder on this computer. */
 class SftpCrossTransfer : public QObject
 {
     Q_OBJECT

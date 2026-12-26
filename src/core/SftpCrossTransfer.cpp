@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 
 #include <fcntl.h>
 
@@ -298,8 +299,9 @@ bool SftpCrossTransfer::downloadFile(void* sftpVoid, const QString& remote, cons
     if (!file) {
         return false;
     }
-    QFile out(local);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    // An existing file is replaced only once the whole download has succeeded.
+    QSaveFile out(local);
+    if (!out.open(QIODevice::WriteOnly)) {
         sftp_close(file);
         return false;
     }
@@ -313,14 +315,11 @@ bool SftpCrossTransfer::downloadFile(void* sftpVoid, const QString& remote, cons
     while (true) {
         if (isCancelled()) {
             sftp_close(file);
-            out.close();
-            QFile::remove(local);
             return false;
         }
         const ssize_t n = sftp_read(file, buf, sizeof(buf));
         if (n < 0) {
             sftp_close(file);
-            out.close();
             return false;
         }
         if (n == 0) {
@@ -328,16 +327,13 @@ bool SftpCrossTransfer::downloadFile(void* sftpVoid, const QString& remote, cons
         }
         if (out.write(buf, n) != n) {
             sftp_close(file);
-            out.close();
             return false;
         }
         done += n;
         emit progress(QFileInfo(local).fileName(), done, total);
     }
     sftp_close(file);
-    const bool flushed = out.flush();
-    out.close();
-    return flushed;
+    return out.commit();
 }
 
 bool SftpCrossTransfer::downloadDir(void* sftpVoid, const QString& remoteDir, const QString& localDir)
@@ -510,7 +506,8 @@ void SftpCrossTransfer::startTransfer(const SessionProfile& sourceProfile,
         emit finished(false, QStringLiteral("nothing to transfer"));
         return;
     }
-    const QString destNorm = normalizeRemote(destDir);
+    const bool toLocal = destProfile.isLocalFiles();
+    const QString destNorm = toLocal ? destDir : normalizeRemote(destDir);
     vlog(QStringLiteral("xfer: %1 entries from %2 -> %3:%4 staging=%5")
              .arg(entries.size())
              .arg(sourceProfile.host, destProfile.host, destNorm, stagingRoot));
@@ -532,20 +529,22 @@ void SftpCrossTransfer::startTransfer(const SessionProfile& sourceProfile,
     void* dstSession = nullptr;
     void* dstSftp = nullptr;
     SshProxyTunnel dstTunnel;
-    if (!connectSftp(destProfile, &dstSession, &dstSftp, &dstTunnel, &err)) {
+    if (!toLocal && !connectSftp(destProfile, &dstSession, &dstSftp, &dstTunnel, &err)) {
         cleanupSftp(srcSession, srcSftp, &srcTunnel);
         emit finished(false, QStringLiteral("destination connect failed: %1").arg(err));
         return;
     }
 
-    if (!mkdirP(dstSftp, destNorm)) {
+    if (!toLocal && !mkdirP(dstSftp, destNorm)) {
         cleanupSftp(srcSession, srcSftp, &srcTunnel);
         cleanupSftp(dstSession, dstSftp, &dstTunnel);
         emit finished(false, QStringLiteral("cannot create destination folder '%1'").arg(destNorm));
         return;
     }
 
-    QDir().mkpath(stagingRoot);
+    if (!toLocal) {
+        QDir().mkpath(stagingRoot);
+    }
     bool allOk = true;
     QString failMsg;
 
@@ -563,7 +562,23 @@ void SftpCrossTransfer::startTransfer(const SessionProfile& sourceProfile,
         emit fileStarted(e.name);
         vlog(QStringLiteral("xfer: file '%1' isDir=%2").arg(e.remotePath).arg(e.isDir));
 
-        if (e.isDir) {
+        if (toLocal) {
+            const QString target = QDir(destNorm).filePath(e.name);
+            const QFileInfo existing(target);
+            if (existing.exists() && existing.isDir() != e.isDir) {
+                allOk = false;
+                failMsg = QStringLiteral("'%1' already exists and is not a %2")
+                              .arg(e.name, e.isDir ? QStringLiteral("folder") : QStringLiteral("file"));
+                break;
+            }
+            if (!(e.isDir ? downloadDir(srcSftp, e.remotePath, target)
+                          : downloadFile(srcSftp, e.remotePath, target))) {
+                allOk = false;
+                failMsg = QStringLiteral("download failed for '%1'").arg(e.name);
+                vlog(failMsg + QStringLiteral(" err=%1").arg(sftpError(srcSession, srcSftp)));
+                break;
+            }
+        } else if (e.isDir) {
             const QString localDir = stagingRoot + QLatin1Char('/') + e.name;
             const QString remoteDest = destNorm + QLatin1Char('/') + e.name;
             if (!downloadDir(srcSftp, e.remotePath, localDir)) {
